@@ -37,6 +37,19 @@ def resolve_markets(symbols: tuple[str, ...]) -> dict[str, int]:
     return DEFAULT_SYMBOLS
 
 
+def _retry_schedule(failed: bool, backoff: float) -> tuple[float, float]:
+    """Reconnect normal closes now; back off only after failures."""
+    return (backoff, min(backoff * 2, 20)) if failed else (0, 1)
+
+
+def _ping_kind(message_type: aiohttp.WSMsgType, payload: Optional[dict]) -> Optional[str]:
+    if message_type == aiohttp.WSMsgType.PING:
+        return "websocket"
+    if message_type == aiohttp.WSMsgType.TEXT and payload and payload.get("type") == "ping":
+        return "application"
+    return None
+
+
 def parse_order_book_message(message: dict) -> Optional[dict[str, Any]]:
     channel = message.get("channel", "")
     if not channel.startswith("order_book:"):
@@ -158,7 +171,10 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
     counts = {coin: {"books": 0, "trades": 0} for coin in markets}
     connections = 0
     errors = []
-    connection_stats = {coin: {"connections": 0, "closes": 0, "errors": 0} for coin in markets}
+    connection_stats = {
+        coin: {"connections": 0, "closes": 0, "errors": 0, "pings": 0}
+        for coin in markets
+    }
     max_event_loop_lag_s = 0.0
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
@@ -193,8 +209,11 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
                     connected_at = None
                     close_reason = "context_exit"
                     close_code = None
+                    failed = False
                     try:
-                        async with session.ws_connect(MAINNET_WS, autoclose=True) as ws:
+                        async with session.ws_connect(
+                            MAINNET_WS, autoclose=True, autoping=False
+                        ) as ws:
                             connections += 1
                             connection_stats[coin]["connections"] += 1
                             connected_at = loop.time()
@@ -219,11 +238,21 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
                                 }:
                                     close_reason = message.type.name
                                     close_code = ws.close_code
+                                    failed = message.type == aiohttp.WSMsgType.ERROR
                                     break
+                                kind = _ping_kind(message.type, None)
+                                if kind:
+                                    connection_stats[coin]["pings"] += 1
+                                    log_connection(coin, "ping", kind=kind)
+                                    await ws.pong(message.data)
+                                    continue
                                 if message.type != aiohttp.WSMsgType.TEXT:
                                     continue
                                 payload = json.loads(message.data)
-                                if payload.get("type") == "ping":
+                                kind = _ping_kind(message.type, payload)
+                                if kind:
+                                    connection_stats[coin]["pings"] += 1
+                                    log_connection(coin, "ping", kind=kind)
                                     await ws.send_str(json.dumps({"type": "pong"}))
                                     continue
                                 parsed = parse_order_book_message(payload)
@@ -241,6 +270,7 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
                             close_code = ws.close_code
                     except Exception as exc:
                         close_reason = "exception"
+                        failed = True
                         error = f"{coin}: {type(exc).__name__}: {exc}"
                         errors.append(error)
                         connection_stats[coin]["errors"] += 1
@@ -255,9 +285,9 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
                                 close_code=close_code,
                                 connected_s=round(loop.time() - connected_at, 3),
                             )
-                    if loop.time() < deadline:
-                        await asyncio.sleep(min(backoff, deadline - loop.time()))
-                        backoff = min(backoff * 2, 20.0)
+                    delay, backoff = _retry_schedule(failed, backoff)
+                    if delay and loop.time() < deadline:
+                        await asyncio.sleep(min(delay, deadline - loop.time()))
 
             async def monitor_event_loop() -> None:
                 nonlocal max_event_loop_lag_s
