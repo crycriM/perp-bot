@@ -5,9 +5,13 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from aiohttp import WSMsgType
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from capture_lighter_lob import (
+    _ping_kind,
+    _retry_schedule,
     parse_order_book_message,
     resolve_markets,
     rest_trades_to_events,
@@ -44,6 +48,18 @@ def test_resolve_markets_includes_rwa_symbols_and_normalizes_names():
         "CRCL": 121,
         "NATGAS": 158,
     }
+
+
+def test_regular_close_reconnects_immediately_but_failure_backs_off():
+    assert _retry_schedule(failed=False, backoff=4) == (0, 1)
+    assert _retry_schedule(failed=True, backoff=4) == (4, 8)
+    assert _retry_schedule(failed=True, backoff=20) == (20, 20)
+
+
+def test_recognizes_application_and_websocket_pings():
+    assert _ping_kind(WSMsgType.TEXT, {"type": "ping"}) == "application"
+    assert _ping_kind(WSMsgType.PING, None) == "websocket"
+    assert _ping_kind(WSMsgType.TEXT, {"type": "update/order_book"}) is None
 
 
 class TestRestTrades:
