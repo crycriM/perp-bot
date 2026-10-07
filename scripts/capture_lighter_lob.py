@@ -11,8 +11,8 @@ Sources:
 - WS `trade/{market_id}`: public trades, deduped by `trade_id` (the subscribe
   snapshot backfills recent trades, which also covers reconnect gaps).
 
-Each market uses its own socket so `connections.jsonl` can distinguish a
-market-channel failure from a host/network-wide pause.
+Each market uses two active sockets. Each independently rebuilds the book from
+a fresh snapshot; the market mux deduplicates offsets and trade ids across both.
 """
 
 from __future__ import annotations
@@ -27,7 +27,11 @@ from typing import Any, Optional
 import aiohttp
 
 MAINNET_WS = "wss://mainnet.zklighter.elliot.ai/stream"
+MAINNET_REST = "https://mainnet.zklighter.elliot.ai"
 DEFAULT_SYMBOLS = {"ETH": 0, "BTC": 1, "SOL": 2, "CRCL": 121, "NATGAS": 158}
+PING_INTERVAL_S = 30
+SOCKETS_PER_MARKET = 2
+PROCESSING_QUEUE_SIZE = 10_000
 
 
 def resolve_markets(symbols: tuple[str, ...]) -> dict[str, int]:
@@ -48,6 +52,10 @@ def _ping_kind(message_type: aiohttp.WSMsgType, payload: Optional[dict]) -> Opti
     if message_type == aiohttp.WSMsgType.TEXT and payload and payload.get("type") == "ping":
         return "application"
     return None
+
+
+def _backfill_covers_gap(trades: list[dict], gap_started_ms: int) -> bool:
+    return len(trades) < 100 or min(int(t["timestamp"]) for t in trades) <= gap_started_ms
 
 
 def parse_order_book_message(message: dict) -> Optional[dict[str, Any]]:
@@ -79,17 +87,24 @@ class BookState:
     def __init__(self) -> None:
         self.bids: dict[str, str] = {}
         self.asks: dict[str, str] = {}
+        self.has_snapshot = False
+        self.ready = False
 
-    def apply(self, parsed: dict[str, Any]) -> None:
+    def apply(self, parsed: dict[str, Any]) -> bool:
         if parsed.get("snapshot"):
             self.bids.clear()
             self.asks.clear()
+            self.has_snapshot = True
+        elif not self.has_snapshot:
+            return False
         for side, levels in ((self.bids, parsed["bids"]), (self.asks, parsed["asks"])):
             for px, sz in levels:
                 if float(sz) == 0:
                     side.pop(px, None)
                 else:
                     side[px] = sz
+        self.ready = bool(self.bids and self.asks)
+        return True
 
     def top(self, n: int) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
         bids = sorted(self.bids.items(), key=lambda kv: float(kv[0]), reverse=True)[:n]
@@ -111,6 +126,30 @@ class BookState:
                 ],
             },
         }
+
+
+class MarketMux:
+    """Deduplicate two socket streams while each socket keeps its own book."""
+
+    def __init__(self, coin: str) -> None:
+        self.coin = coin
+        self.last_book_offset: Optional[int] = None
+        self.seen_trades: set = set()
+
+    def book_event(self, book: BookState, parsed: dict[str, Any]) -> Optional[dict[str, Any]]:
+        if not book.apply(parsed):
+            return None
+        offset = parsed.get("offset")
+        if offset is not None:
+            offset = int(offset)
+            if self.last_book_offset is not None and offset <= self.last_book_offset:
+                return None
+            self.last_book_offset = offset
+        return book.to_hl_event(self.coin, parsed["ts_ms"] or int(time.time() * 1000))
+
+    def trade_event(self, trades: list[dict]) -> Optional[dict[str, Any]]:
+        fresh = trades_to_events(trades, self.seen_trades)
+        return {"channel": "trades", "data": fresh} if fresh else None
 
 
 def rest_trades_to_events(rest_trades: list[dict]) -> list[dict]:
@@ -137,14 +176,18 @@ def rest_trades_to_events(rest_trades: list[dict]) -> list[dict]:
     return events
 
 
+def trades_to_events(trades: list[dict], seen: set) -> list[dict]:
+    fresh = [trade for trade in trades if trade.get("trade_id") not in seen]
+    seen.update(trade.get("trade_id") for trade in fresh)
+    return rest_trades_to_events(fresh)
+
+
 def ws_trades_to_events(message: dict, seen: set) -> list[dict]:
     """Unseen trades from a `trade:{id}` WS message, HL-shaped (dedupes via `seen`)."""
     if not str(message.get("channel", "")).startswith("trade:"):
         return []
     # ponytail: liquidation_trades not captured; add if liquidation flow matters for calibration
-    fresh = [t for t in message.get("trades") or [] if t.get("trade_id") not in seen]
-    seen.update(t.get("trade_id") for t in fresh)
-    return rest_trades_to_events(fresh)
+    return trades_to_events(message.get("trades") or [], seen)
 
 
 def _count_message(counts: dict, event: dict) -> None:
@@ -159,7 +202,8 @@ def _count_message(counts: dict, event: dict) -> None:
                 counts[trade["coin"]]["trades"] += 1
 
 
-async def capture(markets: dict[str, int], duration: float, output_dir: Path) -> dict:
+async def capture(markets: dict[str, int], duration: float, output_dir: Path,
+                  sockets_per_market: int = SOCKETS_PER_MARKET) -> dict:
     global SYMBOL_FOR_MARKET_ID
     SYMBOL_FOR_MARKET_ID = {idx: sym for sym, idx in markets.items()}
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -171,10 +215,22 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
     counts = {coin: {"books": 0, "trades": 0} for coin in markets}
     connections = 0
     errors = []
+    integrity_failures = []
     connection_stats = {
-        coin: {"connections": 0, "closes": 0, "errors": 0, "pings": 0}
+        coin: {
+            "connections": 0, "closes": 0, "errors": 0,
+            "pings_received": 0, "pings_sent": 0, "pongs_received": 0,
+            "pongs_matched": 0,
+            "genuine_gaps": 0, "backfills": 0, "backfilled_trades": 0,
+            "unrecovered_gaps": 0, "max_queue_depth": 0,
+            "max_processing_lag_ms": 0,
+        }
         for coin in markets
     }
+    muxes = {coin: MarketMux(coin) for coin in markets}
+    ready_sockets = {coin: set() for coin in markets}
+    ever_ready = {coin: False for coin in markets}
+    gap_started_ms = {coin: None for coin in markets}
     max_event_loop_lag_s = 0.0
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
@@ -182,33 +238,225 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
         with stream_path.open("a") as stream, connections_path.open("a") as connection_log:
             last_flush = loop.time()
 
-            def write(event: dict) -> None:
+            def write(event: dict, received_at_ms: Optional[int] = None) -> None:
                 nonlocal last_flush
-                record = {"received_at_ms": int(time.time() * 1000), **event}
+                record = {"received_at_ms": received_at_ms or int(time.time() * 1000), **event}
                 stream.write(json.dumps(record, separators=(",", ":")) + "\n")
                 if loop.time() - last_flush >= 1:
                     stream.flush()
                     last_flush = loop.time()
                 _count_message(counts, event)
 
-            def log_connection(coin: str, event: str, **details: Any) -> None:
-                connection_log.write(json.dumps({
+            def log_connection(coin: str, event: str, socket_id: Optional[int] = None,
+                               **details: Any) -> None:
+                record = {
                     "received_at_ms": int(time.time() * 1000),
                     "coin": coin,
                     "event": event,
                     **details,
-                }, separators=(",", ":")) + "\n")
+                }
+                if socket_id is not None:
+                    record["socket_id"] = socket_id
+                connection_log.write(json.dumps(record, separators=(",", ":")) + "\n")
                 connection_log.flush()
 
-            async def capture_market(coin: str, market_id: int) -> None:
-                nonlocal connections
+            async def backfill_trades(coin: str, market_id: int, gap_ms: int) -> None:
+                stats = connection_stats[coin]
+                received_at_ms = int(time.time() * 1000)
+                try:
+                    async with session.get(
+                        f"{MAINNET_REST}/api/v1/recentTrades",
+                        params={"market_id": market_id, "limit": 100},
+                    ) as response:
+                        response.raise_for_status()
+                        payload = await response.json()
+                    trades = list(payload.get("trades") or [])
+                    event = muxes[coin].trade_event(trades)
+                    if event:
+                        write(event, received_at_ms)
+                    emitted = len(event["data"]) if event else 0
+                    stats["backfills"] += 1
+                    stats["backfilled_trades"] += emitted
+                    covered = _backfill_covers_gap(trades, gap_ms)
+                    log_connection(
+                        coin, "trade_backfill", rows=len(trades), emitted=emitted,
+                        gap_ms=received_at_ms - gap_ms, covered=covered,
+                    )
+                    if not covered:
+                        raise RuntimeError("recentTrades(100) did not reach the gap start")
+                except Exception as exc:
+                    stats["unrecovered_gaps"] += 1
+                    failure = f"{coin}: trade backfill failed: {type(exc).__name__}: {exc}"
+                    integrity_failures.append(failure)
+                    log_connection(coin, "integrity_failure", error=failure)
+
+            async def mark_ready(coin: str, market_id: int, socket_id: int) -> None:
+                if socket_id in ready_sockets[coin]:
+                    return
+                recovering = ever_ready[coin] and not ready_sockets[coin]
+                ready_sockets[coin].add(socket_id)
+                ever_ready[coin] = True
+                log_connection(coin, "snapshot_ready", socket_id)
+                if recovering and gap_started_ms[coin] is not None:
+                    started = gap_started_ms[coin]
+                    gap_started_ms[coin] = None
+                    await backfill_trades(coin, market_id, started)
+
+            def mark_unready(coin: str, socket_id: int) -> None:
+                ready_sockets[coin].discard(socket_id)
+                if (ever_ready[coin] and not ready_sockets[coin]
+                        and gap_started_ms[coin] is None and loop.time() < deadline):
+                    gap_started_ms[coin] = int(time.time() * 1000)
+                    connection_stats[coin]["genuine_gaps"] += 1
+                    log_connection(coin, "genuine_gap_started", socket_id)
+
+            async def process_messages(coin: str, market_id: int, socket_id: int,
+                                       ws: Any, queue: asyncio.Queue) -> None:
                 book = BookState()
-                seen_trades: set = set()
+                stats = connection_stats[coin]
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        return
+                    received_at_ms, raw_payload = item
+                    lag_ms = max(0, int(time.time() * 1000) - received_at_ms)
+                    stats["max_processing_lag_ms"] = max(stats["max_processing_lag_ms"], lag_ms)
+                    payload = json.loads(raw_payload)
+                    if _ping_kind(aiohttp.WSMsgType.TEXT, payload):
+                        stats["pings_received"] += 1
+                        log_connection(coin, "ping_received", socket_id, kind="application")
+                        await ws.send_str(json.dumps({"type": "pong"}))
+                        continue
+                    parsed = parse_order_book_message(payload)
+                    if parsed is not None:
+                        event = muxes[coin].book_event(book, parsed)
+                        if event:
+                            write(event, received_at_ms)
+                        if parsed["snapshot"] and book.ready:
+                            await mark_ready(coin, market_id, socket_id)
+                        continue
+                    if str(payload.get("channel", "")).startswith("trade:"):
+                        event = muxes[coin].trade_event(payload.get("trades") or [])
+                        if event:
+                            write(event, received_at_ms)
+
+            async def receive_messages(coin: str, socket_id: int, ws: Any,
+                                       queue: asyncio.Queue,
+                                       pending_pings: dict[bytes, int]) -> dict[str, Any]:
+                stats = connection_stats[coin]
+                try:
+                    while loop.time() < deadline:
+                        remaining = deadline - loop.time()
+                        try:
+                            message = await ws.receive(timeout=min(1.0, max(remaining, 0.01)))
+                        except asyncio.TimeoutError:
+                            continue
+                        received_at_ms = int(time.time() * 1000)
+                        if message.type in {
+                            aiohttp.WSMsgType.CLOSE,
+                            aiohttp.WSMsgType.CLOSED,
+                            aiohttp.WSMsgType.ERROR,
+                        }:
+                            code = message.data if isinstance(message.data, int) else ws.close_code
+                            reason = str(message.extra or "")
+                            if message.type == aiohttp.WSMsgType.ERROR and ws.exception():
+                                reason = f"{reason} {ws.exception()}".strip()
+                            return {"reason": message.type.name, "close_code": code,
+                                    "close_reason": reason,
+                                    "failed": message.type == aiohttp.WSMsgType.ERROR}
+                        kind = _ping_kind(message.type, None)
+                        if kind:
+                            stats["pings_received"] += 1
+                            log_connection(coin, "ping_received", socket_id, kind=kind)
+                            await ws.pong(message.data)
+                            continue
+                        if message.type == aiohttp.WSMsgType.PONG:
+                            stats["pongs_received"] += 1
+                            rtt_ms = None
+                            sent_ns = pending_pings.pop(bytes(message.data), None)
+                            if sent_ns is not None:
+                                stats["pongs_matched"] += 1
+                                rtt_ms = round((time.monotonic_ns() - sent_ns) / 1_000_000, 3)
+                            log_connection(
+                                coin, "pong_received", socket_id,
+                                matched=sent_ns is not None, rtt_ms=rtt_ms,
+                            )
+                            continue
+                        if message.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        queue.put_nowait((received_at_ms, message.data))
+                        depth = queue.qsize()
+                        stats["max_queue_depth"] = max(stats["max_queue_depth"], depth)
+                        if depth > PROCESSING_QUEUE_SIZE:
+                            raise RuntimeError(f"processing queue exceeded {PROCESSING_QUEUE_SIZE}")
+                    return {"reason": "deadline", "close_code": None,
+                            "close_reason": "", "failed": False}
+                finally:
+                    queue.put_nowait(None)
+
+            async def send_pings(coin: str, socket_id: int, ws: Any,
+                                 pending_pings: dict[bytes, int]) -> None:
+                stats = connection_stats[coin]
+                while loop.time() < deadline:
+                    await asyncio.sleep(min(PING_INTERVAL_S, max(0, deadline - loop.time())))
+                    if loop.time() >= deadline:
+                        return
+                    token = time.monotonic_ns()
+                    payload = str(token).encode()
+                    pending_pings[payload] = token
+                    try:
+                        await ws.ping(payload)
+                    except Exception:
+                        pending_pings.pop(payload, None)
+                        raise
+                    stats["pings_sent"] += 1
+                    log_connection(
+                        coin, "ping_sent", socket_id, kind="websocket_control",
+                        token_ns=token,
+                    )
+
+            async def run_connection(coin: str, market_id: int, socket_id: int,
+                                     ws: Any) -> dict[str, Any]:
+                queue: asyncio.Queue = asyncio.Queue()
+                pending_pings: dict[bytes, int] = {}
+                receiver = asyncio.create_task(
+                    receive_messages(coin, socket_id, ws, queue, pending_pings)
+                )
+                processor = asyncio.create_task(
+                    process_messages(coin, market_id, socket_id, ws, queue)
+                )
+                pinger = asyncio.create_task(send_pings(coin, socket_id, ws, pending_pings))
+                tasks = {receiver, processor, pinger}
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        if not task.cancelled() and task.exception():
+                            raise task.exception()
+                    close = (receiver.result() if receiver.done()
+                             else {"reason": "deadline", "close_code": None,
+                                   "close_reason": "", "failed": False})
+                    for task in (receiver, pinger):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(receiver, pinger, return_exceptions=True)
+                    if not processor.done():
+                        await processor
+                    else:
+                        processor.result()
+                    return close
+                finally:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            async def capture_socket(coin: str, market_id: int, socket_id: int) -> None:
+                nonlocal connections
                 backoff = 1.0
                 while loop.time() < deadline:
                     connected_at = None
-                    close_reason = "context_exit"
-                    close_code = None
+                    close = {"reason": "context_exit", "close_code": None,
+                             "close_reason": "", "failed": False}
                     failed = False
                     try:
                         async with session.ws_connect(
@@ -218,71 +466,29 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
                             connection_stats[coin]["connections"] += 1
                             connected_at = loop.time()
                             backoff = 1.0
-                            log_connection(coin, "connected")
+                            log_connection(coin, "connected", socket_id)
                             for kind in ("order_book", "trade"):
                                 await ws.send_str(
                                     json.dumps({"type": "subscribe", "channel": f"{kind}/{market_id}"})
                                 )
-                            while loop.time() < deadline:
-                                remaining = deadline - loop.time()
-                                try:
-                                    message = await ws.receive(
-                                        timeout=min(1.0, max(remaining, 0.01))
-                                    )
-                                except asyncio.TimeoutError:
-                                    continue
-                                if message.type in {
-                                    aiohttp.WSMsgType.CLOSE,
-                                    aiohttp.WSMsgType.CLOSED,
-                                    aiohttp.WSMsgType.ERROR,
-                                }:
-                                    close_reason = message.type.name
-                                    close_code = ws.close_code
-                                    failed = message.type == aiohttp.WSMsgType.ERROR
-                                    break
-                                kind = _ping_kind(message.type, None)
-                                if kind:
-                                    connection_stats[coin]["pings"] += 1
-                                    log_connection(coin, "ping", kind=kind)
-                                    await ws.pong(message.data)
-                                    continue
-                                if message.type != aiohttp.WSMsgType.TEXT:
-                                    continue
-                                payload = json.loads(message.data)
-                                kind = _ping_kind(message.type, payload)
-                                if kind:
-                                    connection_stats[coin]["pings"] += 1
-                                    log_connection(coin, "ping", kind=kind)
-                                    await ws.send_str(json.dumps({"type": "pong"}))
-                                    continue
-                                parsed = parse_order_book_message(payload)
-                                if parsed is not None:
-                                    book.apply(parsed)
-                                    event = book.to_hl_event(coin, parsed["ts_ms"] or int(time.time() * 1000))
-                                    if event is not None:
-                                        write(event)
-                                    continue
-                                trades = ws_trades_to_events(payload, seen_trades)
-                                if trades:
-                                    write({"channel": "trades", "data": trades})
-                            if loop.time() >= deadline:
-                                close_reason = "deadline"
-                            close_code = ws.close_code
+                            close = await run_connection(coin, market_id, socket_id, ws)
+                            failed = close["failed"]
                     except Exception as exc:
-                        close_reason = "exception"
+                        close = {"reason": "exception", "close_code": None,
+                                 "close_reason": f"{type(exc).__name__}: {exc}", "failed": True}
                         failed = True
                         error = f"{coin}: {type(exc).__name__}: {exc}"
                         errors.append(error)
                         connection_stats[coin]["errors"] += 1
-                        log_connection(coin, "error", error=error)
+                        log_connection(coin, "error", socket_id, error=error)
                     finally:
+                        mark_unready(coin, socket_id)
                         if connected_at is not None:
                             connection_stats[coin]["closes"] += 1
                             log_connection(
-                                coin,
-                                "disconnected",
-                                reason=close_reason,
-                                close_code=close_code,
+                                coin, "disconnected", socket_id,
+                                reason=close["reason"], close_code=close["close_code"],
+                                close_reason=close["close_reason"],
                                 connected_s=round(loop.time() - connected_at, 3),
                             )
                     delay, backoff = _retry_schedule(failed, backoff)
@@ -300,13 +506,16 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
                         log_connection("ALL", "event_loop_lag", lag_s=round(lag, 3))
 
             await asyncio.gather(
-                *(capture_market(coin, market_id) for coin, market_id in markets.items()),
+                *(capture_socket(coin, market_id, socket_id)
+                  for coin, market_id in markets.items()
+                  for socket_id in range(sockets_per_market)),
                 monitor_event_loop(),
             )
 
     summary = {
         "symbols": list(markets),
         "duration_s": duration,
+        "sockets_per_market": sockets_per_market,
         "started_at_ms": started_ms,
         "finished_at_ms": int(time.time() * 1000),
         "connections": connections,
@@ -315,7 +524,9 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
         "max_event_loop_lag_s": round(max_event_loop_lag_s, 3),
         "counts": counts,
         "errors": errors,
-        "passed": all(v["books"] > 0 and v["trades"] > 0 for v in counts.values()),
+        "integrity_failures": integrity_failures,
+        "passed": (not integrity_failures
+                   and all(v["books"] > 0 and v["trades"] > 0 for v in counts.values())),
         "events_path": str(stream_path.resolve()),
     }
     (output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -324,7 +535,9 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("symbols", nargs="+", help="Lighter symbols (ETH, BTC, SOL)")
+    parser.add_argument(
+        "symbols", nargs="+", help="Lighter symbols (ETH, BTC, SOL, CRCL, NATGAS)"
+    )
     parser.add_argument("--duration", type=float, default=3600.0)
     parser.add_argument("--minutes", type=float, default=None)
     parser.add_argument("--output", type=Path)

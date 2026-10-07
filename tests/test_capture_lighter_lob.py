@@ -10,11 +10,14 @@ from aiohttp import WSMsgType
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from capture_lighter_lob import (
+    MarketMux,
+    _backfill_covers_gap,
     _ping_kind,
     _retry_schedule,
     parse_order_book_message,
     resolve_markets,
     rest_trades_to_events,
+    trades_to_events,
 )
 
 
@@ -62,6 +65,14 @@ def test_recognizes_application_and_websocket_pings():
     assert _ping_kind(WSMsgType.TEXT, {"type": "update/order_book"}) is None
 
 
+def test_backfill_must_reach_past_gap_start_when_api_page_is_full():
+    full_page = [{"timestamp": 1100 + i} for i in range(100)]
+    assert _backfill_covers_gap(full_page, gap_started_ms=1000) is False
+    full_page[0]["timestamp"] = 999
+    assert _backfill_covers_gap(full_page, gap_started_ms=1000) is True
+    assert _backfill_covers_gap(full_page[:20], gap_started_ms=1000) is True
+
+
 class TestRestTrades:
     def test_trades_csv_row_shape(self):
         rest = [
@@ -96,11 +107,12 @@ class TestRestTrades:
 from capture_lighter_lob import BookState, ws_trades_to_events  # noqa: E402
 
 
-def _msg(kind, bids=(), asks=(), ts_us=1790608177458063):
+def _msg(kind, bids=(), asks=(), ts_us=1790608177458063, offset=1):
     return {
         "type": f"{kind}/order_book",
         "channel": "order_book:0",
         "last_updated_at": ts_us,
+        "offset": offset,
         "order_book": {
             "bids": [{"price": p, "size": s} for p, s in bids],
             "asks": [{"price": p, "size": s} for p, s in asks],
@@ -109,6 +121,26 @@ def _msg(kind, bids=(), asks=(), ts_us=1790608177458063):
 
 
 class TestBookState:
+    def test_delta_before_fresh_snapshot_is_ignored(self):
+        book = BookState()
+        accepted = book.apply(parse_order_book_message(
+            _msg("update", bids=[("100", "2")], asks=[("101", "3")])
+        ))
+        assert accepted is False
+        assert book.top(20) == ([], [])
+
+    def test_socket_is_ready_only_after_a_fresh_snapshot_builds_both_sides(self):
+        book = BookState()
+        book.apply(parse_order_book_message(
+            _msg("subscribed", bids=[("100", "2")], offset=1)
+        ))
+        assert book.has_snapshot is True
+        assert book.ready is False
+        book.apply(parse_order_book_message(
+            _msg("update", asks=[("101", "3")], offset=2)
+        ))
+        assert book.ready is True
+
     def test_snapshot_then_one_sided_delta_keeps_other_side(self):
         book = BookState()
         book.apply(parse_order_book_message(_msg("subscribed", bids=[("99", "1"), ("100", "2")],
@@ -141,6 +173,22 @@ class TestBookState:
         assert event["data"]["time"] == 1790608177458
 
 
+def test_dual_socket_mux_emits_each_book_offset_once():
+    mux = MarketMux("ETH")
+    primary, standby = BookState(), BookState()
+    snapshot = parse_order_book_message(
+        _msg("subscribed", bids=[("99", "1")], asks=[("101", "1")], offset=10)
+    )
+    assert mux.book_event(primary, snapshot) is not None
+    assert mux.book_event(standby, snapshot) is None
+
+    update = parse_order_book_message(
+        _msg("update", bids=[("100", "2")], offset=11)
+    )
+    event = mux.book_event(standby, update)
+    assert event["data"]["levels"][0][0] == {"px": "100", "sz": "2"}
+
+
 class TestWsTrades:
     MSG = {"type": "update/trade", "channel": "trade:1", "trades": [
         {"trade_id": 7, "market_id": 1, "size": "0.02", "price": "80000.1", "timestamp": 5, "is_maker_ask": False},
@@ -157,6 +205,11 @@ class TestWsTrades:
 
     def test_ignores_non_trade_channels(self):
         assert ws_trades_to_events({"channel": "order_book:0"}, set()) == []
+
+    def test_rest_backfill_and_ws_share_trade_id_dedupe(self):
+        seen = {7}
+        assert [t["tid"] for t in trades_to_events(self.MSG["trades"], seen)] == [8]
+        assert ws_trades_to_events(self.MSG, seen) == []
 
 
 def test_loader_dedupes_on_lighter_trade_id(tmp_path):
