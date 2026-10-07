@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 from aiohttp import WSMsgType
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -12,8 +13,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from capture_lighter_lob import (
     MarketMux,
     _backfill_covers_gap,
+    _fetch_gap_trades,
+    _fault_verified,
     _ping_kind,
     _retry_schedule,
+    _validate_fault_window,
     parse_order_book_message,
     resolve_markets,
     rest_trades_to_events,
@@ -71,6 +75,64 @@ def test_backfill_must_reach_past_gap_start_when_api_page_is_full():
     full_page[0]["timestamp"] = 999
     assert _backfill_covers_gap(full_page, gap_started_ms=1000) is True
     assert _backfill_covers_gap(full_page[:20], gap_started_ms=1000) is True
+
+
+def test_fault_gate_requires_successor_snapshots_and_one_covered_gap():
+    stats = {
+        "ETH": {
+            "connections": 4, "snapshots_ready": 4, "genuine_gaps": 1,
+            "backfills": 1, "unrecovered_gaps": 0,
+        },
+    }
+    assert _fault_verified(stats, sockets_per_market=2) is True
+    stats["ETH"]["backfills"] = 0
+    assert _fault_verified(stats, sockets_per_market=2) is False
+
+
+def test_fault_window_must_leave_time_to_recover():
+    _validate_fault_window(duration=90, after=40, gap=3)
+    with pytest.raises(ValueError, match="fault window"):
+        _validate_fault_window(duration=40, after=40, gap=3)
+
+
+@pytest.mark.asyncio
+async def test_gap_backfill_paginates_public_trades_when_recent_page_is_too_new():
+    class Response:
+        def __init__(self, payload):
+            self.payload = payload
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        def raise_for_status(self):
+            return None
+
+        async def json(self):
+            return self.payload
+
+    class Session:
+        def __init__(self, payloads):
+            self.payloads = iter(payloads)
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append((url, kwargs["params"]))
+            return Response(next(self.payloads))
+
+    too_new = [{"trade_id": i, "timestamp": 2000 + i} for i in range(100)]
+    session = Session([
+        {"trades": too_new},
+        {"trades": too_new, "next_cursor": "older"},
+        {"trades": [{"trade_id": -1, "timestamp": 999}]},
+    ])
+    trades, pages, covered = await _fetch_gap_trades(session, market_id=1, gap_ms=1000)
+    assert covered is True
+    assert pages == 3
+    assert trades[-1]["trade_id"] == -1
+    assert session.calls[-1][1]["cursor"] == "older"
 
 
 class TestRestTrades:
@@ -210,6 +272,11 @@ class TestWsTrades:
         seen = {7}
         assert [t["tid"] for t in trades_to_events(self.MSG["trades"], seen)] == [8]
         assert ws_trades_to_events(self.MSG, seen) == []
+
+    def test_duplicate_trade_ids_inside_one_page_are_emitted_once(self):
+        seen: set = set()
+        duplicated = [self.MSG["trades"][0], self.MSG["trades"][0]]
+        assert [t["tid"] for t in trades_to_events(duplicated, seen)] == [7]
 
 
 def test_loader_dedupes_on_lighter_trade_id(tmp_path):

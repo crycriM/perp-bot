@@ -32,6 +32,8 @@ DEFAULT_SYMBOLS = {"ETH": 0, "BTC": 1, "SOL": 2, "CRCL": 121, "NATGAS": 158}
 PING_INTERVAL_S = 30
 SOCKETS_PER_MARKET = 2
 PROCESSING_QUEUE_SIZE = 10_000
+BACKFILL_PAGE_LIMIT = 100
+MAX_BACKFILL_PAGES = 20
 
 
 def resolve_markets(symbols: tuple[str, ...]) -> dict[str, int]:
@@ -55,7 +57,65 @@ def _ping_kind(message_type: aiohttp.WSMsgType, payload: Optional[dict]) -> Opti
 
 
 def _backfill_covers_gap(trades: list[dict], gap_started_ms: int) -> bool:
-    return len(trades) < 100 or min(int(t["timestamp"]) for t in trades) <= gap_started_ms
+    return (len(trades) < BACKFILL_PAGE_LIMIT
+            or min(int(t["timestamp"]) for t in trades) <= gap_started_ms)
+
+
+async def _fetch_gap_trades(session: Any, market_id: int,
+                            gap_ms: int) -> tuple[list[dict], int, bool]:
+    timeout = aiohttp.ClientTimeout(total=10)
+    async with session.get(
+        f"{MAINNET_REST}/api/v1/recentTrades",
+        params={"market_id": market_id, "limit": BACKFILL_PAGE_LIMIT},
+        timeout=timeout,
+    ) as response:
+        response.raise_for_status()
+        payload = await response.json()
+    trades = list(payload.get("trades") or [])
+    if _backfill_covers_gap(trades, gap_ms):
+        return trades, 1, True
+
+    cursor = None
+    seen_cursors = set()
+    for page in range(1, MAX_BACKFILL_PAGES + 1):
+        params = {
+            "market_id": market_id, "market_type": "all",
+            "sort_by": "trade_id", "sort_dir": "desc", "limit": BACKFILL_PAGE_LIMIT,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        async with session.get(
+            f"{MAINNET_REST}/api/v1/trades", params=params, timeout=timeout,
+        ) as response:
+            response.raise_for_status()
+            payload = await response.json()
+        batch = list(payload.get("trades") or [])
+        trades.extend(batch)
+        if batch and min(int(t["timestamp"]) for t in batch) <= gap_ms:
+            return trades, page + 1, True
+        cursor = payload.get("next_cursor")
+        if not cursor or cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
+    # ponytail: cap recovery reads; fail integrity instead of hammering the venue.
+    return trades, page + 1, False
+
+
+def _validate_fault_window(duration: float, after: Optional[float], gap: float) -> None:
+    if after is not None and (after <= 0 or gap <= 0 or after + gap >= duration):
+        raise ValueError("fault window must be positive and end before the capture deadline")
+
+
+def _fault_verified(stats: dict[str, dict], sockets_per_market: int) -> bool:
+    expected_connections = sockets_per_market * 2
+    return bool(stats) and all(
+        row["connections"] >= expected_connections
+        and row["snapshots_ready"] >= expected_connections
+        and row["genuine_gaps"] == 1
+        and row["backfills"] == 1
+        and row["unrecovered_gaps"] == 0
+        for row in stats.values()
+    )
 
 
 def parse_order_book_message(message: dict) -> Optional[dict[str, Any]]:
@@ -177,8 +237,13 @@ def rest_trades_to_events(rest_trades: list[dict]) -> list[dict]:
 
 
 def trades_to_events(trades: list[dict], seen: set) -> list[dict]:
-    fresh = [trade for trade in trades if trade.get("trade_id") not in seen]
-    seen.update(trade.get("trade_id") for trade in fresh)
+    fresh = []
+    for trade in trades:
+        trade_id = trade.get("trade_id")
+        if trade_id in seen:
+            continue
+        seen.add(trade_id)
+        fresh.append(trade)
     return rest_trades_to_events(fresh)
 
 
@@ -202,8 +267,12 @@ def _count_message(counts: dict, event: dict) -> None:
                 counts[trade["coin"]]["trades"] += 1
 
 
-async def capture(markets: dict[str, int], duration: float, output_dir: Path,
-                  sockets_per_market: int = SOCKETS_PER_MARKET) -> dict:
+async def capture(
+    markets: dict[str, int], duration: float, output_dir: Path,
+    sockets_per_market: int = SOCKETS_PER_MARKET,
+    fault_after_s: Optional[float] = None, fault_duration_s: float = 3,
+) -> dict:
+    _validate_fault_window(duration, fault_after_s, fault_duration_s)
     global SYMBOL_FOR_MARKET_ID
     SYMBOL_FOR_MARKET_ID = {idx: sym for sym, idx in markets.items()}
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -221,7 +290,9 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
             "connections": 0, "closes": 0, "errors": 0,
             "pings_received": 0, "pings_sent": 0, "pongs_received": 0,
             "pongs_matched": 0,
+            "snapshots_ready": 0,
             "genuine_gaps": 0, "backfills": 0, "backfilled_trades": 0,
+            "backfill_pages": 0,
             "unrecovered_gaps": 0, "max_queue_depth": 0,
             "max_processing_lag_ms": 0,
         }
@@ -231,6 +302,9 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
     ready_sockets = {coin: set() for coin in markets}
     ever_ready = {coin: False for coin in markets}
     gap_started_ms = {coin: None for coin in markets}
+    fault_active = asyncio.Event()
+    fault_triggered = False
+    backfill_tasks: set[asyncio.Task] = set()
     max_event_loop_lag_s = 0.0
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
@@ -264,43 +338,42 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
                 stats = connection_stats[coin]
                 received_at_ms = int(time.time() * 1000)
                 try:
-                    async with session.get(
-                        f"{MAINNET_REST}/api/v1/recentTrades",
-                        params={"market_id": market_id, "limit": 100},
-                    ) as response:
-                        response.raise_for_status()
-                        payload = await response.json()
-                    trades = list(payload.get("trades") or [])
+                    trades, pages, covered = await _fetch_gap_trades(
+                        session, market_id, gap_ms,
+                    )
                     event = muxes[coin].trade_event(trades)
                     if event:
                         write(event, received_at_ms)
                     emitted = len(event["data"]) if event else 0
                     stats["backfills"] += 1
                     stats["backfilled_trades"] += emitted
-                    covered = _backfill_covers_gap(trades, gap_ms)
+                    stats["backfill_pages"] += pages
                     log_connection(
-                        coin, "trade_backfill", rows=len(trades), emitted=emitted,
+                        coin, "trade_backfill", rows=len(trades), pages=pages, emitted=emitted,
                         gap_ms=received_at_ms - gap_ms, covered=covered,
                     )
                     if not covered:
-                        raise RuntimeError("recentTrades(100) did not reach the gap start")
+                        raise RuntimeError("paginated trade history did not reach the gap start")
                 except Exception as exc:
                     stats["unrecovered_gaps"] += 1
                     failure = f"{coin}: trade backfill failed: {type(exc).__name__}: {exc}"
                     integrity_failures.append(failure)
                     log_connection(coin, "integrity_failure", error=failure)
 
-            async def mark_ready(coin: str, market_id: int, socket_id: int) -> None:
+            def mark_ready(coin: str, market_id: int, socket_id: int) -> None:
                 if socket_id in ready_sockets[coin]:
                     return
                 recovering = ever_ready[coin] and not ready_sockets[coin]
                 ready_sockets[coin].add(socket_id)
                 ever_ready[coin] = True
+                connection_stats[coin]["snapshots_ready"] += 1
                 log_connection(coin, "snapshot_ready", socket_id)
                 if recovering and gap_started_ms[coin] is not None:
                     started = gap_started_ms[coin]
                     gap_started_ms[coin] = None
-                    await backfill_trades(coin, market_id, started)
+                    task = asyncio.create_task(backfill_trades(coin, market_id, started))
+                    backfill_tasks.add(task)
+                    task.add_done_callback(backfill_tasks.discard)
 
             def mark_unready(coin: str, socket_id: int) -> None:
                 ready_sockets[coin].discard(socket_id)
@@ -333,7 +406,7 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
                         if event:
                             write(event, received_at_ms)
                         if parsed["snapshot"] and book.ready:
-                            await mark_ready(coin, market_id, socket_id)
+                            mark_ready(coin, market_id, socket_id)
                         continue
                     if str(payload.get("channel", "")).startswith("trade:"):
                         event = muxes[coin].trade_event(payload.get("trades") or [])
@@ -346,6 +419,10 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
                 stats = connection_stats[coin]
                 try:
                     while loop.time() < deadline:
+                        if fault_active.is_set():
+                            return {"reason": "fault_injection", "close_code": None,
+                                    "close_reason": "controlled public-feed gap",
+                                    "failed": False}
                         remaining = deadline - loop.time()
                         try:
                             message = await ws.receive(timeout=min(1.0, max(remaining, 0.01)))
@@ -454,6 +531,10 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
                 nonlocal connections
                 backoff = 1.0
                 while loop.time() < deadline:
+                    while fault_active.is_set() and loop.time() < deadline:
+                        await asyncio.sleep(min(.05, deadline - loop.time()))
+                    if loop.time() >= deadline:
+                        return
                     connected_at = None
                     close = {"reason": "context_exit", "close_code": None,
                              "close_reason": "", "failed": False}
@@ -495,6 +576,18 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
                     if delay and loop.time() < deadline:
                         await asyncio.sleep(min(delay, deadline - loop.time()))
 
+            async def inject_fault() -> None:
+                nonlocal fault_triggered
+                if fault_after_s is None:
+                    return
+                await asyncio.sleep(fault_after_s)
+                fault_triggered = True
+                fault_active.set()
+                log_connection("ALL", "fault_injection_started", duration_s=fault_duration_s)
+                await asyncio.sleep(min(fault_duration_s, max(0, deadline - loop.time())))
+                fault_active.clear()
+                log_connection("ALL", "fault_injection_ended")
+
             async def monitor_event_loop() -> None:
                 nonlocal max_event_loop_lag_s
                 while loop.time() < deadline:
@@ -510,8 +603,15 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
                   for coin, market_id in markets.items()
                   for socket_id in range(sockets_per_market)),
                 monitor_event_loop(),
+                inject_fault(),
             )
+            if backfill_tasks:
+                await asyncio.gather(*backfill_tasks)
 
+    fault_verified = (
+        fault_after_s is None
+        or (fault_triggered and _fault_verified(connection_stats, sockets_per_market))
+    )
     summary = {
         "symbols": list(markets),
         "duration_s": duration,
@@ -525,7 +625,15 @@ async def capture(markets: dict[str, int], duration: float, output_dir: Path,
         "counts": counts,
         "errors": errors,
         "integrity_failures": integrity_failures,
+        "fault_injection": {
+            "configured": fault_after_s is not None,
+            "after_s": fault_after_s,
+            "duration_s": fault_duration_s if fault_after_s is not None else None,
+            "triggered": fault_triggered,
+            "verified": fault_verified,
+        },
         "passed": (not integrity_failures
+                   and fault_verified
                    and all(v["books"] > 0 and v["trades"] > 0 for v in counts.values())),
         "events_path": str(stream_path.resolve()),
     }
@@ -541,17 +649,28 @@ def main() -> int:
     parser.add_argument("--duration", type=float, default=3600.0)
     parser.add_argument("--minutes", type=float, default=None)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--fault-after", type=float,
+                        help="seconds before one controlled all-socket public-feed gap")
+    parser.add_argument("--fault-duration", type=float, default=3.0,
+                        help="controlled gap duration in seconds (default: 3)")
     args = parser.parse_args()
     duration = args.minutes * 60.0 if args.minutes else args.duration
     if not 0 < duration <= 86400:
         parser.error("duration must be in (0, 86400]")
+    try:
+        _validate_fault_window(duration, args.fault_after, args.fault_duration)
+    except ValueError as exc:
+        parser.error(str(exc))
     unknown = [s for s in args.symbols if s.upper() not in DEFAULT_SYMBOLS]
     if unknown:
         parser.error(f"unknown symbols (add to DEFAULT_SYMBOLS): {unknown}")
     markets = resolve_markets(tuple(args.symbols))
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     output = args.output or Path("data") / f"lighter_lob_{stamp}"
-    summary = asyncio.run(capture(markets, duration, output))
+    summary = asyncio.run(capture(
+        markets, duration, output,
+        fault_after_s=args.fault_after, fault_duration_s=args.fault_duration,
+    ))
     print(json.dumps(summary, indent=2))
     return 0 if summary["passed"] else 1
 
