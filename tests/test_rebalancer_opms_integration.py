@@ -6,7 +6,7 @@ the native OPMS (`opms.service.app`, uvicorn in-process) with the mock
 adapter, and the intent router must land a correctly sized, running
 `passive_aggressive_v2` strategy on the right account.
 
-Runs in dex_executor's own venv (fastapi + uvicorn + opms installed);
+Runs in a dedicated venv with fastapi, uvicorn, and native OPMS installed;
 skips in environments without the OPMS service stack.
 """
 
@@ -39,11 +39,20 @@ from perp_bot.rebalancer import BasketRebalancer, RebalanceConfig  # noqa: E402
 
 
 @pytest_asyncio.fixture
-async def opms_url():
-    """Serve the real OPMS app with uvicorn in-process; yield its base URL."""
+async def opms_url(tmp_path, monkeypatch):
+    """Serve OPMS with an isolated database for each test."""
     import aiohttp
     import uvicorn
+    from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+    from opms.service import database
     from opms.service.app import app
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'opms.db'}")
+    monkeypatch.setattr(database, "engine", engine)
+    monkeypatch.setattr(
+        database, "async_session_factory",
+        async_sessionmaker(engine, expire_on_commit=False),
+    )
 
     with socket.socket() as s:
         s.bind(("localhost", 0))
@@ -53,22 +62,26 @@ async def opms_url():
     server.install_signal_handlers = lambda: None  # pytest owns the loop's signals
     task = asyncio.create_task(server.serve())
 
-    base = f"http://localhost:{port}"
-    async with aiohttp.ClientSession() as session:
-        for _ in range(100):  # 10 s worst case
-            try:
-                async with session.get(f"{base}/health") as resp:
-                    if resp.status == 200:
-                        break
-            except aiohttp.ClientError:
-                await asyncio.sleep(0.1)
-        else:
-            raise RuntimeError("OPMS did not come up within 10 s")
+    try:
+        base = f"http://localhost:{port}"
+        async with aiohttp.ClientSession() as session:
+            for _ in range(100):  # 10 s worst case
+                try:
+                    async with session.get(f"{base}/health") as resp:
+                        if resp.status == 200:
+                            break
+                except aiohttp.ClientError:
+                    await asyncio.sleep(0.1)
+            else:
+                raise RuntimeError("OPMS did not come up within 10 s")
 
-    yield base
-
-    server.should_exit = True
-    await asyncio.wait_for(task, 10)
+        yield base
+    finally:
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(task, 10)
+        finally:
+            await engine.dispose()
 
 
 def _drifted_configs() -> list[PerpPairConfig]:
