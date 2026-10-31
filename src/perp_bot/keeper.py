@@ -2,23 +2,42 @@ import asyncio
 import dataclasses
 import json
 import logging
+import math
 import time
+import uuid
 from collections import deque
 from dataclasses import dataclass
+from typing import Callable
 
 from mm_core.contracts import ExecIntent, MarketSnapshot, QuoteSpec
 from mm_core.inventory import PerpInventory
 from mm_core.markout import MarkoutTracker
 from mm_core.pnl import Fill, PnLLedger
-from mm_core.risk_policy import Decision, RiskPolicy
+from mm_core.risk_policy import Decision, RiskPolicy, URGENCY
 from mm_core.regime import evaluate_regime
-from mm_core.as_core import gueant_half_spread, gueant_reservation_price
+from mm_core.as_core import gueant_quote_prices, glft_quote_prices
 from mm_core.vol import VOLATILITY_MODELS
 
 from perp_bot.config import PerpPairConfig
+from perp_bot.margin_health import fail_closed_margin_available
 from perp_bot.opms_client import OpmsClient
 
 logger = logging.getLogger(__name__)
+
+MID_HISTORY_LEN = 200  # regime/vol window; the backtest slices to the same length
+MAX_TICK_ERRORS = 5  # consecutive failed ticks before resting quotes are pulled
+
+
+def _quote_price(
+    price: float, size: float, tick: float | None, *, round_up: bool,
+) -> float | None:
+    if size <= 0 or not math.isfinite(price) or price <= 0:
+        return None
+    if tick is not None:
+        units = price / tick
+        price = (math.ceil(units - 1e-12) if round_up
+                 else math.floor(units + 1e-12)) * tick
+    return price if price > 0 else None
 
 @dataclass
 class DecisionRecord:
@@ -30,9 +49,20 @@ class DecisionRecord:
     urgency: str
     inventory: float
     equity: float
+    margin_available: float
     total_pnl: float
     intent_sent: bool
     intent: ExecIntent | None
+    regime_state: str = "unknown"
+    regime_transition: str | None = None
+    regime_raw_open: bool | None = None
+    regime_provisional: bool = False
+    regime_half_life: float | None = None
+    regime_hurst: float | None = None
+    regime_trending: bool | None = None
+    regime_sample_count: int | None = None
+    regime_sample_interval_s: float | None = None
+    regime_history_span_s: float | None = None
 
 class Keeper:
     """Keeper loop: ingest, evaluate, actuate via intents."""
@@ -49,20 +79,33 @@ class Keeper:
         self.config = config
         self.tick_s = tick_s
         self.shadow_mode = shadow_mode
+        if not shadow_mode and config.max_market_data_age_s is None:
+            raise ValueError("max_market_data_age_s is required for a live Keeper")
         self._risk = RiskPolicy(cfg=config.risk)
+        self.intent_transform: Callable[[Decision, ExecIntent | None, float, float], ExecIntent | None] | None = None
         self._markout = MarkoutTracker(horizons=(10.0, 30.0, 60.0))
         self._pnl = PnLLedger(venue=config.exchange, symbol=config.coin)
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._equity = 0.0
-        self._mid_history: deque = deque(maxlen=200)
+        self._margin_available: float | None = None
+        self._mid_history: deque = deque(maxlen=MID_HISTORY_LEN)
         self._running = False
         self._last_funding_ts: float | None = None
+        self._last_md_rx = time.monotonic()  # local receipt time of the last usable snapshot
+        self._tick_errors = 0
+        self._last_decision: Decision | None = None
+        self._execution_intent_signature: tuple | None = None
+        self._execution_intent_id: str | None = None
         # JSON-lines decision record — the shadow-mode artifact
         self._decision_log = open(decision_log_path, "a") if decision_log_path else None
 
     async def _on_snapshot(self, data):
         ts = data.get("ts", time.time())
-        mid = data.get("mid", 0.0)
+        mid = data.get("mid")
+        if not (isinstance(mid, (int, float)) and math.isfinite(mid) and mid > 0):
+            logger.warning(f"Dropping snapshot with unusable mid={mid!r}")
+            return
+        self._last_md_rx = time.monotonic()
         self._mid_history.append((ts, mid))
         self._markout.on_mid(ts, mid)
         self._pnl.mark(ts, mid)
@@ -82,15 +125,24 @@ class Keeper:
 
     async def _on_fill(self, data):
         ts = data.get("ts", time.time())
-        side = data.get("side", "buy")
-        price = data.get("price", 0.0)
-        size = data.get("size", 0.0)
+        side = data.get("side")
+        price = data.get("price")
+        size = data.get("size")
         fee = data.get("fee", 0.0)
+        # Position is re-read from OPMS every tick, so dropping a bad fill is safe;
+        # guessing its side/price/size is not.
+        if (side not in ("buy", "sell")
+                or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (price, size, fee))
+                or price <= 0 or size <= 0):
+            logger.error(f"Dropping malformed fill: {data!r}")
+            return
         mid_at_fill = self._mid_history[-1][1] if self._mid_history else price
         self._markout.on_fill(ts, side, price, size)
         self._pnl.on_fill(Fill(ts=ts, side=side, price=price, size=size,
                                 fee=fee, mid_at_fill=mid_at_fill))
         delta = size if side == "buy" else -size
+        # Keep fills reflected between ticks; OPMS resnapshot remains authoritative,
+        # while the HB controller uses this as its last-known fallback on errors.
         self._inventory.position += delta
         logger.info(f"Fill: {side} {size} @ {price}, pos={self._inventory.position}")
 
@@ -120,6 +172,7 @@ class Keeper:
             self._reconcile_pnl_position(pos.position)
             self._inventory.position = pos.position
             self._equity = pos.equity
+            self._margin_available = pos.margin_available
 
     def _reconcile_pnl_position(self, opms_position: float) -> None:
         """A missed fill (dropped websocket message, restart) leaves the
@@ -174,6 +227,10 @@ class Keeper:
             self._apply_positions(positions)
             if positions.get(coin) is None:
                 self._equity = 1.0
+                self._margin_available = fail_closed_margin_available(
+                    None,
+                    source=f"missing OPMS position snapshot for {coin}",
+                )
 
             prices = [p for _, p in self._mid_history]
             regime = evaluate_regime(list(self._mid_history))
@@ -184,16 +241,45 @@ class Keeper:
                 inventory=self._inventory, regime=regime,
                 avg_markout_bps=avg_markout,
                 target_inventory=self.config.target_inventory,
+                margin_available=self._margin_available,
             )
+            gate = self._risk.last_regime_gate
+            reason = self._risk.last_reason
+
+            # Same gate as the backtest/HB controller: quotes priced off a stale mid are
+            # free options for the market. Cancel-only (target = current, no flatten).
+            stale_s = time.monotonic() - self._last_md_rx
+            max_age = self.config.max_market_data_age_s
+            stale = (max_age is not None and stale_s > max_age
+                     and decision in (Decision.QUOTE, Decision.WIDEN))
+            if stale:
+                decision, urgency = Decision.STOP_QUOTING, URGENCY[Decision.STOP_QUOTING]
+                reason = f"stale market data {stale_s:.1f}s > {max_age}s"
 
             intent = self._actuate(decision, urgency, ts, mid, regime)
+            if stale and intent is not None:
+                intent = dataclasses.replace(intent, target_inventory=self._inventory.position)
+            if self.intent_transform is not None:
+                intent = self.intent_transform(decision, intent, self._inventory.position, mid)
+            if intent is not None and intent.quote is None:
+                signature = (decision, intent.target_inventory, intent.urgency, intent.strategy_hint)
+                if signature != self._execution_intent_signature or self._execution_intent_id is None:
+                    self._execution_intent_signature = signature
+                    self._execution_intent_id = f"keeper:{coin}:{uuid.uuid4().hex[:12]}"
+                intent = dataclasses.replace(intent, client_id=self._execution_intent_id)
+            else:
+                self._execution_intent_signature = None
+                self._execution_intent_id = None
             intent_sent = False
             if intent:
                 if self.shadow_mode:
                     logger.info("Shadow mode: logging intent without sending to OPMS")
                 else:
-                    await self.client.send_intent(intent)
+                    response = await self.client.send_intent(intent)
                     intent_sent = True
+                    if (isinstance(response, dict)
+                            and response.get("status") in {"completed", "failed", "cancelled"}):
+                        self._execution_intent_id = None
 
             total_pnl = self._pnl.explain(ts, mid, include_events=False).total_pnl
             record = DecisionRecord(
@@ -203,18 +289,56 @@ class Keeper:
                 decision=decision.value, urgency=urgency,
                 inventory=self._inventory.position,
                 equity=self._equity,
+                margin_available=self._margin_available,
                 total_pnl=total_pnl,
                 intent_sent=intent_sent,
                 intent=intent,
+                regime_state=gate.state.value if gate else "unknown",
+                regime_transition=gate.transition if gate else None,
+                regime_raw_open=gate.raw_open if gate else None,
+                regime_provisional=gate.provisional if gate else False,
+                regime_half_life=regime.half_life,
+                regime_hurst=regime.hurst,
+                regime_trending=regime.trending,
+                regime_sample_count=regime.sample_count,
+                regime_sample_interval_s=regime.sample_interval_s,
+                regime_history_span_s=regime.history_span_s,
             )
             self._log_decision(record)
-            logger.info(
-                f"tick t={ts:.0f} mid={mid:.2f} reg={record.regime} "
-                f"dec={decision.value} urg={urgency} inv={self._inventory.position:.2f} "
-                f"eq={self._equity:.2f}"
+            # Decision changes are the audit trail: log them in full. Steady ticks stay at DEBUG
+            # (the JSONL decision log already has every one).
+            changed = decision is not self._last_decision
+            self._last_decision = decision
+            logger.log(
+                logging.WARNING if changed and decision is not Decision.QUOTE else
+                logging.INFO if changed else logging.DEBUG,
+                f"tick t={ts:.0f} mid={mid:.2f} dec={decision.value} urg={urgency} "
+                f"reason=[{reason}] inv={self._inventory.position:.4g} eq={self._equity:.2f} "
+                f"margin={self._margin_available} regime={record.regime}/{record.regime_state}"
+                f"{' (changed)' if changed else ''}"
             )
-        except Exception as e:
-            logger.error(f"Tick error: {e}")
+            self._tick_errors = 0
+        except Exception:
+            self._tick_errors += 1
+            logger.exception(f"Tick error ({self._tick_errors} consecutive)")
+            if self._tick_errors % MAX_TICK_ERRORS == 0:
+                await self._pull_quotes()
+
+    async def _pull_quotes(self) -> None:
+        """Best-effort cancel-only intent: a tick that keeps failing must not leave quotes
+        resting at prices nobody is updating any more."""
+        logger.critical(f"{MAX_TICK_ERRORS} consecutive tick errors — pulling resting quotes")
+        cfg, pos = self.config, self._inventory.position
+        if self.shadow_mode:
+            return
+        try:
+            await self.client.send_intent(ExecIntent(
+                venue=cfg.exchange, coin=cfg.coin, account_id=cfg.account_id,
+                target_inventory=pos, current_inventory=pos, quote=None,
+                urgency="immediate", strategy_hint="passive_aggressive",
+            ))
+        except Exception:
+            logger.exception("Could not send quote-pull intent")
 
     def _log_decision(self, record: DecisionRecord) -> None:
         """Append the per-cycle decision record as a JSON line (shadow artifact)."""
@@ -224,67 +348,147 @@ class Keeper:
         self._decision_log.write(json.dumps(d) + "\n")
         self._decision_log.flush()
 
-    def _actuate(self, decision: Decision, urgency: str, ts: float, mid: float, regime) -> ExecIntent:
-        coin = self.config.coin
-        gamma = self.config.gamma
-        sigma = VOLATILITY_MODELS["close_to_close"](list(self._mid_history))
-        kappa = self.config.kappa
+    def _actuate(self, decision: Decision, urgency: str, ts: float, mid: float, regime) -> ExecIntent | None:
+        return build_intent(
+            self.config, decision, urgency, mid, self._inventory.position,
+            list(self._mid_history), self._inventory.caps().max_position,
+        )
 
-        pos = self._inventory.position
-        q_target = self.config.target_inventory
 
-        if decision == Decision.QUOTE:
-            r = gueant_reservation_price(mid, pos, gamma, sigma, kappa, q_target=q_target)
-            hs = gueant_half_spread(gamma, sigma, kappa)
-            return ExecIntent(
-                venue=self.config.exchange, coin=coin, account_id=self.config.account_id,
-                target_inventory=pos,
-                current_inventory=pos,
-                quote=QuoteSpec(
-                    bid_price=r - hs, ask_price=r + hs,
-                    bid_size=self._inventory.caps().max_position * 0.1,
-                    ask_size=self._inventory.caps().max_position * 0.1,
+def build_intent(
+    config: PerpPairConfig, decision: Decision, urgency: str, mid: float,
+    pos: float, mid_history: list, max_position: float,
+) -> ExecIntent | None:
+    """Decision -> ExecIntent. Pure, so the live keeper and the backtest
+    actuate through the exact same code."""
+    coin = config.coin
+    gamma = config.gamma
+    sigma = VOLATILITY_MODELS["close_to_close"](mid_history)
+    kappa = config.kappa
+
+    q_target = config.target_inventory
+    normalized_inventory = (pos - q_target) / max_position
+    nominal_size = config.quote_size or max_position * 0.1
+
+    if decision in {Decision.QUOTE, Decision.WIDEN}:
+        multiplier = config.widen_factor if decision == Decision.WIDEN else 1.0
+        if config.pricing_model == "glft":
+            bid_price, ask_price = glft_quote_prices(
+                mid, (pos - q_target) / nominal_size, gamma,
+                config.sigma_bps_sqrt_s, kappa, config.arrival_rate_per_s,
+                spread_multiplier=multiplier,
+            )
+        elif config.pricing_model == "fixed":
+            half = config.fixed_half_spread_bps * multiplier / 1e4
+            bid_price, ask_price = mid * (1 - half), mid * (1 + half)
+        else:
+            bid_price, ask_price = gueant_quote_prices(
+                mid, normalized_inventory, gamma, sigma, kappa,
+                spread_multiplier=multiplier,
+            )
+        if config.pricing_model != "legacy":
+            floor = max(0.0, config.maker_fee_bps + config.min_edge_bps) / 1e4
+            bid_price = min(bid_price, mid * (1 - floor))
+            ask_price = max(ask_price, mid * (1 + floor))
+        # Halved quotes below the venue minimum are dropped by the executor,
+        # leaving no quotes at all; keep the floor (never above nominal).
+        # GLFT's A and inventory unit were estimated for this nominal lot.
+        widen_size = nominal_size * (0.5 if decision == Decision.WIDEN and config.pricing_model == "legacy" else 1)
+        if config.min_quote_notional > 0 and mid > 0:
+            widen_size = max(widen_size, min(nominal_size, config.min_quote_notional * 1.1 / mid))
+        bid_size, ask_size = bounded_quote_sizes(
+            pos, q_target, max_position, widen_size,
+            min_size=(config.min_quote_notional * 1.1 / min(bid_price, ask_price)
+                      if config.min_quote_notional and config.pricing_model != "legacy" else 0.0),
+        )
+        if config.size_step:
+            bid_size = math.floor(bid_size / config.size_step + 1e-10) * config.size_step
+            ask_size = math.floor(ask_size / config.size_step + 1e-10) * config.size_step
+        return ExecIntent(
+            venue=config.exchange, coin=coin, account_id=config.account_id,
+            target_inventory=q_target,
+            current_inventory=pos,
+            quote=QuoteSpec(
+                bid_price=_quote_price(
+                    bid_price, bid_size, config.price_tick, round_up=False,
                 ),
-                urgency=urgency,
-            )
-        elif decision == Decision.WIDEN:
-            r = gueant_reservation_price(mid, pos, gamma, sigma, kappa, q_target=q_target)
-            hs = gueant_half_spread(gamma, sigma, kappa) * self.config.widen_factor
-            return ExecIntent(
-                venue=self.config.exchange, coin=coin, account_id=self.config.account_id,
-                target_inventory=pos,
-                current_inventory=pos,
-                quote=QuoteSpec(
-                    bid_price=r - hs, ask_price=r + hs,
-                    bid_size=self._inventory.caps().max_position * 0.05,
-                    ask_size=self._inventory.caps().max_position * 0.05,
+                ask_price=_quote_price(
+                    ask_price, ask_size, config.price_tick, round_up=True,
                 ),
-                urgency=urgency,
-            )
-        elif decision == Decision.STOP_QUOTING:
-            return ExecIntent(
-                venue=self.config.exchange, coin=coin, account_id=self.config.account_id,
-                target_inventory=pos,
-                current_inventory=pos,
-                quote=None,
-                urgency=urgency,
-            )
-        elif decision == Decision.DE_RISK:
-            return ExecIntent(
-                venue=self.config.exchange, coin=coin, account_id=self.config.account_id,
-                target_inventory=q_target,
-                current_inventory=pos,
-                quote=None,
-                urgency=urgency,
-                strategy_hint="passive_aggressive",
-            )
-        elif decision == Decision.EMERGENCY_EXIT:
-            return ExecIntent(
-                venue=self.config.exchange, coin=coin, account_id=self.config.account_id,
-                target_inventory=0.0,  # full flatten always overrides any structural tilt
-                current_inventory=pos,
-                quote=None,
-                urgency="emergency",
-                strategy_hint="twap",
-            )
-        return None
+                bid_size=bid_size,
+                ask_size=ask_size,
+            ),
+            urgency=urgency,
+        )
+    elif decision == Decision.STOP_QUOTING:
+        # Cancel this leg's quotes. Only the portfolio coordinator may set a
+        # nontrivial stop target: zero net USDC is a basket, not a leg, goal.
+        return ExecIntent(
+            venue=config.exchange, coin=coin, account_id=config.account_id,
+            target_inventory=0.0 if q_target == 0 else pos,
+            current_inventory=pos,
+            quote=None,
+            urgency=urgency,
+            strategy_hint="passive_aggressive",
+        )
+    elif decision == Decision.DE_RISK:
+        return ExecIntent(
+            venue=config.exchange, coin=coin, account_id=config.account_id,
+            target_inventory=q_target,
+            current_inventory=pos,
+            quote=None,
+            urgency=urgency,
+            strategy_hint="passive_aggressive",
+        )
+    elif decision == Decision.EMERGENCY_EXIT:
+        return ExecIntent(
+            venue=config.exchange, coin=coin, account_id=config.account_id,
+            target_inventory=0.0,  # full flatten always overrides any structural tilt
+            current_inventory=pos,
+            quote=None,
+            urgency="emergency",
+            strategy_hint="twap",
+        )
+    return None
+
+def bounded_quote_sizes(
+    position: float, target: float, cap: float, nominal_size: float, *, min_size: float = 0.0,
+) -> tuple[float, float]:
+    """Return quote sizes whose *single full fill* stays inside safety bounds.
+
+    Inventory is capped relative to the structural target.  The quote that
+    moves inventory toward that target may cross it by a minimum executable
+    lot, but can never cross flat or a hard cap. For a directional leg, the
+    opposite quote is clipped at flat as well; the execution layer also
+    marks that side reduce-only to protect against stale overlapping
+    orders and position-cache lag.
+    """
+    lower = target - cap
+    upper = target + cap
+    bid_size = min(nominal_size, max(upper - position, 0.0))
+    ask_size = min(nominal_size, max(position - lower, 0.0))
+
+    if position < target:
+        bid_size = min(bid_size, max(target - position, min_size))
+    elif position > target:
+        ask_size = min(ask_size, max(position - target, min_size))
+
+    # An inventory-reducing maker order is sent reduce-only by the
+    # execution layer. Cap it to the position it can actually close, both
+    # to avoid venue rejection and to preserve the current sign. This
+    # closed a live-soak failure where a Buy orde was followed by a
+    # larger ask fill, leaving an unintended short position.
+    if position > 0:
+        ask_size = min(ask_size, position)
+    elif position < 0:
+        bid_size = min(bid_size, -position)
+    if target > 0 and position <= 0:
+        ask_size = 0.0
+    elif target < 0 and position >= 0:
+        bid_size = 0.0
+
+    epsilon = 1e-12
+    return (
+        0.0 if bid_size < max(epsilon, min_size) else bid_size,
+        0.0 if ask_size < max(epsilon, min_size) else ask_size,
+    )

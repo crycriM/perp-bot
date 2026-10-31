@@ -3,4 +3,11 @@ __pycache__/
 .pytest_cache/
 .venv/
 *.egg-info/
+logs/
+data/
+logs/
 *.csv
+*.log
+*.jsonl
+
+project-internal/

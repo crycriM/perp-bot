@@ -5,20 +5,31 @@ import pytest
 
 from mm_core.contracts import ExecIntent
 from mm_core.inventory import Caps
+from mm_core.risk_policy import Decision
 
 from perp_bot.config import PerpPairConfig
-from perp_bot.keeper import Keeper
+from perp_bot.keeper import Keeper, build_intent
 from perp_bot.opms_client import Position
+
+
+_MARGIN_NOT_SET = object()
 
 
 class FakeOpmsClient:
     """Fake OPMS client with canned snapshots + configurable position."""
 
-    def __init__(self, snapshots=None, position=0.0, equity=1000.0):
+    def __init__(
+        self,
+        snapshots=None,
+        position=0.0,
+        equity=1000.0,
+        margin_available=_MARGIN_NOT_SET,
+    ):
         self.snapshots = snapshots or []
         self.sends: list[ExecIntent] = []
         self.position = position
         self.equity = equity
+        self.margin_available = equity if margin_available is _MARGIN_NOT_SET else margin_available
         self.resnapshot_calls = 0
         self._on_snapshot_cb = None
         self._on_fill_cb = None
@@ -47,7 +58,10 @@ class FakeOpmsClient:
 
     async def get_positions(self):
         return {
-            "BTC": Position(coin="BTC", position=self.position, equity=self.equity),
+            "BTC": Position(
+                coin="BTC", position=self.position, equity=self.equity,
+                margin_available=self.margin_available,
+            ),
         }
 
     async def resnapshot_positions(self):
@@ -57,6 +71,8 @@ class FakeOpmsClient:
 
 def make_keeper(client, config=None, **kwargs):
     config = config or PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5)
+    if config.max_market_data_age_s is None and not kwargs.get("shadow_mode", False):
+        config.max_market_data_age_s = 15.0
     keeper = Keeper(client, config, tick_s=0.01, **kwargs)
     client.on_snapshot(keeper._on_snapshot)
     client.on_fill(keeper._on_fill)
@@ -88,6 +104,65 @@ async def test_keeper_normal_quote():
     q = quote_intents[-1].quote
     assert q.bid_price < q.ask_price
     assert quote_intents[-1].current_inventory == 0.0
+
+
+def test_quote_builder_is_price_scale_invariant_and_uses_venue_grid():
+    low_config = PerpPairConfig(
+        coin="ENA", gamma=10.0, kappa=1000.0,
+        quote_size=40.0, price_tick=0.00001,
+        caps=Caps(max_position=400.0, critical_position=500.0),
+    )
+    high_config = PerpPairConfig(
+        coin="ENA", gamma=10.0, kappa=1000.0,
+        quote_size=40.0, price_tick=0.01,
+        caps=Caps(max_position=400.0, critical_position=500.0),
+    )
+
+    low = build_intent(
+        low_config, Decision.QUOTE, "passive", 0.25, 0.0,
+        [(0.0, 0.24), (900.0, 0.25), (1800.0, 0.25)],
+        low_config.caps.max_position,
+    ).quote
+    high = build_intent(
+        high_config, Decision.QUOTE, "passive", 250.0, 0.0,
+        [(0.0, 240.0), (900.0, 250.0), (1800.0, 250.0)],
+        high_config.caps.max_position,
+    ).quote
+
+    assert high.bid_price / low.bid_price == pytest.approx(1000.0)
+    assert high.ask_price / low.ask_price == pytest.approx(1000.0)
+    assert low.bid_size == low.ask_size == 40.0
+    assert low.bid_price / low_config.price_tick == pytest.approx(
+        round(low.bid_price / low_config.price_tick)
+    )
+    assert low.ask_price / low_config.price_tick == pytest.approx(
+        round(low.ask_price / low_config.price_tick)
+    )
+
+
+def test_quote_builder_normalizes_inventory_by_cap():
+    low_config = PerpPairConfig(
+        coin="ENA", gamma=10.0, kappa=1000.0,
+        quote_size=40.0, price_tick=0.00001,
+        caps=Caps(max_position=400.0, critical_position=500.0),
+    )
+    high_config = PerpPairConfig(
+        coin="ENA", gamma=10.0, kappa=1000.0,
+        quote_size=0.04, price_tick=0.01,
+        caps=Caps(max_position=0.4, critical_position=0.5),
+    )
+
+    low = build_intent(
+        low_config, Decision.QUOTE, "passive", 0.25, 40.0,
+        [(0.0, 0.24), (900.0, 0.25), (1800.0, 0.25)], 400.0,
+    ).quote
+    high = build_intent(
+        high_config, Decision.QUOTE, "passive", 250.0, 0.04,
+        [(0.0, 240.0), (900.0, 250.0), (1800.0, 250.0)], 0.4,
+    ).quote
+
+    assert high.bid_price / low.bid_price == pytest.approx(1000.0)
+    assert high.ask_price / low.ask_price == pytest.approx(1000.0)
 
 
 @pytest.mark.asyncio
@@ -163,6 +238,83 @@ async def test_keeper_de_risk_targets_structural_tilt_not_zero():
 
 
 @pytest.mark.asyncio
+async def test_keeper_quote_stop_cancels_without_per_leg_flatten():
+    """Only the basket coordinator may turn a quote stop into a close."""
+    config = PerpPairConfig(
+        coin="BTC", gamma=1.0, kappa=0.5, target_inventory=4.0,
+        caps=Caps(max_position=10.0, critical_position=20.0),
+    )
+    client = FakeOpmsClient(snapshots(), position=-2.0)
+    keeper = make_keeper(client, config)
+    await client.start()
+    keeper._inventory.position = -2.0
+
+    intent = keeper._actuate(
+        Decision.STOP_QUOTING, "immediate", time.time(), 50_000.0, None
+    )
+
+    assert intent.quote is None
+    assert intent.current_inventory == pytest.approx(-2.0)
+    assert intent.target_inventory == pytest.approx(-2.0)
+    assert intent.urgency == "immediate"
+    assert intent.strategy_hint == "passive_aggressive"
+
+
+@pytest.mark.asyncio
+async def test_transformed_portfolio_intent_is_sent_and_logged(tmp_path):
+    client = FakeOpmsClient(snapshots(), position=1.0)
+    log = tmp_path / "decisions.jsonl"
+    keeper = make_keeper(client, decision_log_path=str(log))
+    keeper.intent_transform = lambda decision, intent, pos, mid: ExecIntent(
+        venue="hyperliquid", coin="BTC", target_inventory=0.75,
+        current_inventory=pos, quote=None, urgency="immediate",
+    )
+    await client.start()
+    await keeper._tick()
+    await keeper.stop()
+    record = json.loads(log.read_text().splitlines()[-1])
+    assert client.sends[-1].target_inventory == 0.75
+    assert record["intent"]["target_inventory"] == 0.75
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "position", "expected_bid", "expected_ask"),
+    [
+        # A buy moving a long structural leg toward q*=0.4 lands at q*, not beyond it.
+        (0.4, 0.35, 0.05, 0.10),
+        # The symmetric short case caps the sell that moves toward q*=-4.
+        (-4.0, -3.95, 1.0, 0.05),
+        # An inventory-reducing ask cannot flip a long structural leg short.
+        (0.4, 0.0769, 0.10, 0.0769),
+        # Nor can an inventory-reducing bid flip a short structural leg long.
+        (-4.0, -0.25, 0.25, 1.0),
+        # If a long structural leg is already short, only quote back toward flat.
+        (0.4, -0.05, 0.05, 0.0),
+        # Symmetric protection for a short structural leg that is currently long.
+        (-4.0, 0.25, 0.0, 0.25),
+    ],
+)
+async def test_keeper_quote_sizes_cannot_cross_structural_boundaries(
+    target, position, expected_bid, expected_ask
+):
+    config = PerpPairConfig(
+        coin="BTC", gamma=1.0, kappa=0.5, target_inventory=target,
+        caps=Caps(max_position=1.0 if abs(target) < 1 else 10.0, critical_position=20.0),
+    )
+    client = FakeOpmsClient(snapshots(drift=1.0), position=position)
+    keeper = make_keeper(client, config)
+    await client.start()
+    keeper._inventory.position = position
+
+    intent = keeper._actuate(Decision.QUOTE, "passive", time.time(), 50_000.0, None)
+
+    assert intent.target_inventory == pytest.approx(target)
+    assert intent.quote.bid_size == pytest.approx(expected_bid)
+    assert intent.quote.ask_size == pytest.approx(expected_ask)
+
+
+@pytest.mark.asyncio
 async def test_keeper_emergency_exit_on_drawdown():
     client = FakeOpmsClient(snapshots(), equity=1000.0)
     keeper = make_keeper(client)
@@ -174,6 +326,70 @@ async def test_keeper_emergency_exit_on_drawdown():
         await keeper._tick()
 
     assert any(s.urgency == "emergency" for s in client.sends)
+
+
+@pytest.mark.asyncio
+async def test_keeper_emergency_exit_on_margin_health_breach():
+    """HL publishes tokenToAvailableAfterMaintenance (spot total − cross
+    maintenance margin used). A hard breach of the margin-health ratio must
+    escalate to emergency exit with a full flatten (target 0, not q*)."""
+    config = PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5, target_inventory=2.0)
+    client = FakeOpmsClient(snapshots(), position=2.0, equity=300.0, margin_available=15.0)  # 5% < 10%
+    keeper = make_keeper(client, config)
+    await client.start()
+
+    for _ in range(3):
+        await keeper._tick()
+
+    emergency = [s for s in client.sends if s.urgency == "emergency"]
+    assert emergency, f"expected an emergency intent, got {client.sends}"
+    assert emergency[-1].target_inventory == 0.0  # full flatten overrides the tilt
+
+
+@pytest.mark.asyncio
+async def test_keeper_de_risk_on_soft_margin_health_breach():
+    """A soft margin-health breach de-risks back toward the structural tilt."""
+    config = PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5, target_inventory=2.0)
+    client = FakeOpmsClient(snapshots(), position=2.0, equity=300.0, margin_available=45.0)  # 15% < 20%
+    keeper = make_keeper(client, config)
+    await client.start()
+
+    for _ in range(3):
+        await keeper._tick()
+
+    de_risk = [s for s in client.sends if s.quote is None and s.urgency != "emergency"]
+    assert de_risk, f"expected a de-risk intent, got {client.sends}"
+    assert de_risk[-1].target_inventory == pytest.approx(2.0)
+
+
+@pytest.mark.asyncio
+async def test_keeper_margin_health_absent_fails_closed(caplog):
+    """A missing safety input must cancel quotes and request a full flatten."""
+    config = PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5)
+    client = FakeOpmsClient(snapshots(drift=10.0), position=0.0, equity=1000.0, margin_available=None)
+    keeper = make_keeper(client, config)
+    await client.start()
+
+    for _ in range(5):
+        await keeper._tick()
+
+    assert client.sends
+    assert all(s.quote is None for s in client.sends)
+    assert all(s.urgency == "emergency" for s in client.sends)
+    assert "failing closed" in caplog.text
+
+
+@pytest.mark.parametrize("margin_available", ["not-a-number", float("nan"), float("inf"), float("-inf")])
+def test_position_bad_margin_health_fails_closed(margin_available, caplog):
+    pos = Position(
+        coin="BTC",
+        position=1.0,
+        equity=1000.0,
+        margin_available=margin_available,
+    )
+
+    assert pos.margin_available == 0.0
+    assert "failing closed" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -214,7 +430,7 @@ async def test_keeper_on_error_survives_resnapshot_failure():
 
     async def failing_resnapshot():
         client.resnapshot_calls += 1
-        raise RuntimeError("Cannot connect to host 127.0.0.1:8000")
+        raise RuntimeError("Cannot connect to the local OPMS service")
 
     client.resnapshot_positions = failing_resnapshot
     keeper = make_keeper(client)
@@ -225,6 +441,21 @@ async def test_keeper_on_error_survives_resnapshot_failure():
 
     assert client.resnapshot_calls == 1
     assert keeper._inventory.position == 0.0  # unchanged: reconciliation was skipped
+
+
+@pytest.mark.asyncio
+async def test_keeper_nan_equity_stops_quoting_and_logs(tmp_path):
+    """Producers signal "no equity reading" as NaN: cancel quotes, don't crash the tick or the log."""
+    log_path = tmp_path / "decisions.jsonl"
+    client = FakeOpmsClient(snapshots(drift=10.0), equity=float("nan"), margin_available=100.0)
+    keeper = make_keeper(client, decision_log_path=str(log_path))
+    await client.start()
+
+    await keeper._tick()
+    await keeper.stop()
+
+    assert keeper._last_decision is Decision.STOP_QUOTING
+    assert json.loads(log_path.read_text().splitlines()[0])["decision"] == "stop_quoting"
 
 
 @pytest.mark.asyncio
@@ -243,7 +474,8 @@ async def test_keeper_writes_jsonl_decision_log(tmp_path):
     assert len(lines) == 3
     rec = json.loads(lines[0])
     assert {"ts", "mid", "regime", "decision", "urgency",
-            "inventory", "equity", "total_pnl"} <= rec.keys()
+            "inventory", "equity", "margin_available", "total_pnl"} <= rec.keys()
+    assert rec["margin_available"] == pytest.approx(1000.0)
     assert rec["source"] == "live"
     assert rec["intent_sent"] is True
 
@@ -331,3 +563,68 @@ async def test_keeper_reconciles_pnl_ledger_position_on_drift():
     assert keeper._pnl.position == pytest.approx(3.0)
     b = keeper.pnl_explain()
     assert any(f.label == "reconcile" for f in b.fills)
+
+
+def test_widen_size_keeps_venue_minimum_notional():
+    config = PerpPairConfig(
+        coin="ENA", quote_size=39.0, price_tick=0.00001, min_quote_notional=10.0,
+        caps=Caps(max_position=195.0, critical_position=390.0),
+    )
+    hist = [(0.0, 0.26), (900.0, 0.26), (1800.0, 0.26)]
+    q = build_intent(
+        config, Decision.WIDEN, "passive", 0.26, 0.0, hist, config.caps.max_position,
+    ).quote
+    assert q.bid_size * 0.26 >= 10.0  # was 19.5 ENA (~$5): silently dropped
+    assert q.bid_size <= 39.0
+    config.min_quote_notional = 0.0
+    q = build_intent(
+        config, Decision.WIDEN, "passive", 0.26, 0.0, hist, config.caps.max_position,
+    ).quote
+    assert q.bid_size == 19.5
+
+
+@pytest.mark.asyncio
+async def test_keeper_drops_unusable_mid_and_malformed_fill():
+    client = FakeOpmsClient(snapshots(drift=10.0))
+    keeper = make_keeper(client)
+    await client.start()
+    n = len(keeper._mid_history)
+    for bad in ({"ts": 1.0}, {"ts": 1.0, "mid": 0.0}, {"ts": 1.0, "mid": float("nan")}):
+        await keeper._on_snapshot(bad)
+    assert len(keeper._mid_history) == n  # nothing poisoned the history
+
+    for bad in ({"side": None, "price": 1.0, "size": 1.0}, {"side": "buy", "price": 0.0, "size": 1.0},
+                {"side": "buy", "price": 1.0, "size": float("nan")}, {"price": 1.0, "size": 1.0}):
+        await keeper._on_fill({"ts": 1.0, **bad})
+    assert keeper._inventory.position == 0 and not keeper._pnl.fills
+
+
+@pytest.mark.asyncio
+async def test_keeper_stale_market_data_pulls_quotes_without_flattening():
+    client = FakeOpmsClient(snapshots(drift=10.0))
+    client.position = 2.0
+    keeper = make_keeper(client, PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5, max_market_data_age_s=2.0))
+    await client.start()
+    await keeper._tick()
+    assert client.sends[-1].quote is not None  # fresh data -> quotes
+
+    keeper._last_md_rx -= 60  # feed went silent
+    await keeper._tick()
+    stale = client.sends[-1]
+    assert stale.quote is None and stale.target_inventory == 2.0 == stale.current_inventory
+
+
+@pytest.mark.asyncio
+async def test_keeper_pulls_quotes_after_repeated_tick_errors():
+    from perp_bot.keeper import MAX_TICK_ERRORS
+
+    client = FakeOpmsClient(snapshots(drift=10.0))
+    keeper = make_keeper(client)
+    await client.start()
+
+    async def boom():
+        raise RuntimeError("opms down")
+    client.get_positions = boom
+    for _ in range(MAX_TICK_ERRORS):
+        await keeper._tick()
+    assert len(client.sends) == 1 and client.sends[0].quote is None

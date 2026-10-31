@@ -13,7 +13,6 @@ def make_client():
         ws_base_url="ws://localhost:8080",
         exchange="hyperliquid",
         coin="BTC",
-        api_key="test_key",
         pair_config=MagicMock(),
         account_id="default",
     )
@@ -35,6 +34,7 @@ async def test_get_positions_hits_real_endpoints_and_merges_equity():
     position_resp = json_response({
         "venue": "hyperliquid", "coin": "BTC-USD", "side": "long",
         "quantity": "1.5", "entry_price": "50000", "unrealized_pnl": "10",
+        "margin_available": "750.0",
     })
     equity_resp = json_response({"exchange": "hyperliquid", "account_id": "default", "equity": "1000.0"})
 
@@ -55,6 +55,31 @@ async def test_get_positions_hits_real_endpoints_and_merges_equity():
     assert "BTC" in positions
     assert positions["BTC"].position == pytest.approx(1.5)
     assert positions["BTC"].equity == pytest.approx(1000.0)
+    assert positions["BTC"].margin_available == pytest.approx(750.0)
+
+
+@pytest.mark.asyncio
+async def test_get_positions_bad_margin_health_fails_closed(caplog):
+    client = make_client()
+    mock_session = AsyncMock()
+    mock_session.closed = False
+    mock_session.get = lambda url: (
+        json_response({"equity": "500.0"})
+        if "equity" in url else
+        json_response({
+            "side": "long",
+            "quantity": "2.0",
+            "entry_price": "1",
+            "unrealized_pnl": "0",
+            "margin_available": "not-a-number",
+        })
+    )
+    client._session = mock_session
+
+    positions = await client.get_positions()
+
+    assert positions["BTC"].margin_available == 0.0
+    assert "failing closed" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -65,7 +90,10 @@ async def test_get_positions_short_side_is_negative():
     mock_session.get = lambda url: (
         json_response({"exchange": "hyperliquid", "account_id": "default", "equity": "500.0"})
         if "equity" in url else
-        json_response({"side": "short", "quantity": "2.0", "entry_price": "1", "unrealized_pnl": "0"})
+        json_response({
+            "side": "short", "quantity": "2.0", "entry_price": "1",
+            "unrealized_pnl": "0", "margin_available": "400.0",
+        })
     )
     client._session = mock_session
 
@@ -93,7 +121,10 @@ async def test_resnapshot_positions_calls_get_positions():
     mock_session.closed = False
     mock_session.get = lambda url: (
         json_response({"equity": "1000.0"}) if "equity" in url else
-        json_response({"side": "long", "quantity": "0.0", "entry_price": "0", "unrealized_pnl": "0"})
+        json_response({
+            "side": "long", "quantity": "0.0", "entry_price": "0",
+            "unrealized_pnl": "0", "margin_available": "1000.0",
+        })
     )
     client._session = mock_session
 
@@ -289,3 +320,72 @@ class _AsyncIter:
         if not self._items:
             raise StopAsyncIteration
         return self._items.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_send_intent_refuses_invalid_intent_and_http_errors():
+    from mm_core.contracts import ExecIntent, QuoteSpec
+
+    client = make_client()
+    mock_session = AsyncMock()
+    mock_session.closed = False
+    mock_session.post = lambda url, json=None: json_response({"detail": "nope"}, status=422)
+    client._session = mock_session
+
+    crossed = ExecIntent("hl", "BTC", 0.0, QuoteSpec(2.0, 1.0, 1.0, 1.0))
+    with pytest.raises(ValueError, match="quote_crossed"):
+        await client.send_intent(crossed)
+    ok = ExecIntent("hl", "BTC", 0.0, QuoteSpec(1.0, 2.0, 1.0, 1.0))
+    with pytest.raises(RuntimeError, match="422"):
+        await client.send_intent(ok)
+
+
+@pytest.mark.asyncio
+async def test_get_positions_rejects_unknown_side():
+    client = make_client()
+    mock_session = AsyncMock()
+    mock_session.closed = False
+    mock_session.get = lambda url: (
+        json_response({"equity": "500.0"}) if "equity" in url else
+        json_response({"side": "LONG", "quantity": "2.0", "margin_available": "400.0"})
+    )
+    client._session = mock_session
+    with pytest.raises(ValueError, match="malformed OPMS position"):
+        await client.get_positions()
+
+
+@pytest.mark.asyncio
+async def test_ws_loop_survives_bad_message_and_callback_error():
+    client = make_client()
+    received = []
+
+    async def on_snapshot(data):
+        if data.get("boom"):
+            raise RuntimeError("callback bug")
+        received.append(data)
+    client.on_snapshot(on_snapshot)
+
+    def text(payload):
+        m = MagicMock(type=aiohttp.WSMsgType.TEXT)
+        m.json.return_value = payload
+        return m
+    bad_json = MagicMock(type=aiohttp.WSMsgType.TEXT)
+    bad_json.json.side_effect = ValueError("not json")
+    msgs = [bad_json, text({"type": "market_data", "data": {"boom": 1}}),
+            text({"type": "market_data", "data": {"mid": 5.0}}), MagicMock(type=aiohttp.WSMsgType.CLOSED)]
+
+    ws_cm = MagicMock()
+    ws_cm.__aenter__ = AsyncMock(return_value=_AsyncIter(msgs))
+    ws_cm.__aexit__ = AsyncMock(return_value=False)
+    mock_session = AsyncMock()
+    mock_session.closed = False
+    mock_session.ws_connect = lambda url: ws_cm
+    client._session = mock_session
+
+    task = asyncio.create_task(client._md_ws_loop())
+    await asyncio.sleep(0.05)
+    assert not task.done()  # the loop is alive and past both bad messages
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert received == [{"mid": 5.0}]
