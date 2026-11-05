@@ -12,7 +12,9 @@ Sources:
   snapshot backfills recent trades, which also covers reconnect gaps).
 
 Each market uses two active sockets. Each independently rebuilds the book from
-a fresh snapshot; the market mux deduplicates offsets and trade ids across both.
+a fresh snapshot; the market mux deduplicates book nonces and trade ids across both.
+`order_book.nonce` is the global book sequence; the top-level `offset` is a
+per-gateway counter and must not be compared across sockets.
 """
 
 from __future__ import annotations
@@ -128,7 +130,8 @@ def parse_order_book_message(message: dict) -> Optional[dict[str, Any]]:
     return {
         "coin": SYMBOL_FOR_MARKET_ID.get(market_id, f"M{market_id}"),
         "ts_ms": int(int(message.get("last_updated_at") or 0) // 1000),
-        "offset": message.get("offset"),
+        "nonce": book.get("nonce"),
+        "begin_nonce": book.get("begin_nonce"),
         "snapshot": str(message.get("type", "")).startswith("subscribed/"),
         "bids": [[entry["price"], entry["size"]] for entry in book.get("bids", [])],
         "asks": [[entry["price"], entry["size"]] for entry in book.get("asks", [])],
@@ -149,6 +152,7 @@ class BookState:
         self.asks: dict[str, str] = {}
         self.has_snapshot = False
         self.ready = False
+        self.nonce: Optional[int] = None
 
     def apply(self, parsed: dict[str, Any]) -> bool:
         if parsed.get("snapshot"):
@@ -157,6 +161,13 @@ class BookState:
             self.has_snapshot = True
         elif not self.has_snapshot:
             return False
+        elif (parsed.get("begin_nonce") is not None and self.nonce is not None
+              and int(parsed["begin_nonce"]) != self.nonce):
+            # A skipped delta corrupts this socket's book; the caller reconnects for a fresh snapshot.
+            raise ValueError(f"order book nonce gap: expected begin {self.nonce}, "
+                             f"got {parsed['begin_nonce']}")
+        if parsed.get("nonce") is not None:
+            self.nonce = int(parsed["nonce"])
         for side, levels in ((self.bids, parsed["bids"]), (self.asks, parsed["asks"])):
             for px, sz in levels:
                 if float(sz) == 0:
@@ -193,18 +204,18 @@ class MarketMux:
 
     def __init__(self, coin: str) -> None:
         self.coin = coin
-        self.last_book_offset: Optional[int] = None
+        self.last_book_nonce: Optional[int] = None
         self.seen_trades: set = set()
 
     def book_event(self, book: BookState, parsed: dict[str, Any]) -> Optional[dict[str, Any]]:
         if not book.apply(parsed):
             return None
-        offset = parsed.get("offset")
-        if offset is not None:
-            offset = int(offset)
-            if self.last_book_offset is not None and offset <= self.last_book_offset:
+        nonce = parsed.get("nonce")
+        if nonce is not None:
+            nonce = int(nonce)
+            if self.last_book_nonce is not None and nonce <= self.last_book_nonce:
                 return None
-            self.last_book_offset = offset
+            self.last_book_nonce = nonce
         return book.to_hl_event(self.coin, parsed["ts_ms"] or int(time.time() * 1000))
 
     def trade_event(self, trades: list[dict]) -> Optional[dict[str, Any]]:
