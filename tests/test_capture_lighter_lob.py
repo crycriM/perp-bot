@@ -31,6 +31,8 @@ BOOK_MSG = {
     "offset": 13394388,
     "order_book": {
         "code": 0,
+        "nonce": 26738175516,
+        "begin_nonce": 26738175500,
         "asks": [{"price": "2671.37", "size": "4.4516"}],
         "bids": [{"price": "2671.20", "size": "1.2"}],
     },
@@ -44,6 +46,8 @@ class TestOrderBookParser:
         assert parsed["ts_ms"] == 1790608177458  # venue µs -> loader-ms
         assert parsed["bids"] == [["2671.20", "1.2"]]
         assert parsed["asks"] == [["2671.37", "4.4516"]]
+        # nonce is the global book sequence; offset is a per-gateway-node counter
+        assert (parsed["nonce"], parsed["begin_nonce"]) == (26738175516, 26738175500)
 
     def test_ignores_unknown_channel(self):
         assert parse_order_book_message({"channel": "connected"}) is None
@@ -169,13 +173,16 @@ class TestRestTrades:
 from capture_lighter_lob import BookState, ws_trades_to_events  # noqa: E402
 
 
-def _msg(kind, bids=(), asks=(), ts_us=1790608177458063, offset=1):
+def _msg(kind, bids=(), asks=(), ts_us=1790608177458063, offset=1,
+         nonce=None, begin_nonce=None):
     return {
         "type": f"{kind}/order_book",
         "channel": "order_book:0",
         "last_updated_at": ts_us,
         "offset": offset,
         "order_book": {
+            "nonce": nonce,
+            "begin_nonce": begin_nonce,
             "bids": [{"price": p, "size": s} for p, s in bids],
             "asks": [{"price": p, "size": s} for p, s in asks],
         },
@@ -235,20 +242,52 @@ class TestBookState:
         assert event["data"]["time"] == 1790608177458
 
 
-def test_dual_socket_mux_emits_each_book_offset_once():
+def test_dual_socket_mux_emits_each_book_nonce_once():
     mux = MarketMux("ETH")
     primary, standby = BookState(), BookState()
-    snapshot = parse_order_book_message(
-        _msg("subscribed", bids=[("99", "1")], asks=[("101", "1")], offset=10)
-    )
-    assert mux.book_event(primary, snapshot) is not None
-    assert mux.book_event(standby, snapshot) is None
+    # Same global nonce reaches both sockets with unrelated per-node offsets.
+    assert mux.book_event(primary, parse_order_book_message(_msg(
+        "subscribed", bids=[("99", "1")], asks=[("101", "1")], offset=10, nonce=100,
+    ))) is not None
+    assert mux.book_event(standby, parse_order_book_message(_msg(
+        "subscribed", bids=[("99", "1")], asks=[("101", "1")], offset=5000, nonce=100,
+    ))) is None
 
-    update = parse_order_book_message(
-        _msg("update", bids=[("100", "2")], offset=11)
-    )
-    event = mux.book_event(standby, update)
+    event = mux.book_event(standby, parse_order_book_message(_msg(
+        "update", bids=[("100", "2")], offset=5001, nonce=101, begin_nonce=100,
+    )))
     assert event["data"]["levels"][0][0] == {"px": "100", "sz": "2"}
+
+
+def test_mux_keeps_emitting_after_failover_to_lower_offset_gateway():
+    """2026-10-07 17:34 UTC: after a 1012 restart every BTC socket sat on a
+    gateway whose offsets were below the dead socket's; books froze for 89 s."""
+    mux = MarketMux("BTC")
+    dead, successor = BookState(), BookState()
+    assert mux.book_event(dead, parse_order_book_message(_msg(
+        "subscribed", bids=[("99", "1")], asks=[("101", "1")], offset=9_000_000, nonce=100,
+    ))) is not None
+    assert mux.book_event(successor, parse_order_book_message(_msg(
+        "subscribed", bids=[("99", "1")], asks=[("102", "1")], offset=6_000_000, nonce=105,
+    ))) is not None
+    assert mux.book_event(successor, parse_order_book_message(_msg(
+        "update", bids=[("100", "1")], offset=6_000_001, nonce=106, begin_nonce=105,
+    ))) is not None
+
+
+def test_book_rejects_a_delta_that_skips_nonces():
+    book = BookState()
+    book.apply(parse_order_book_message(_msg(
+        "subscribed", bids=[("99", "1")], asks=[("101", "1")], nonce=100, begin_nonce=0,
+    )))
+    assert book.apply(parse_order_book_message(_msg(
+        "update", bids=[("100", "1")], nonce=105, begin_nonce=100,
+    )))
+    with pytest.raises(ValueError, match="nonce"):
+        book.apply(parse_order_book_message(_msg(
+            "update", asks=[("100.5", "1")], nonce=110, begin_nonce=107,
+        )))
+    assert book.top(20) == ([("100", "1"), ("99", "1")], [("101", "1")])  # gap not applied
 
 
 class TestWsTrades:
