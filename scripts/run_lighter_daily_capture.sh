@@ -10,7 +10,8 @@ set -uo pipefail
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 py="$repo_root/.venv/bin/python"
-symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE CRCL COIN XAU QQQ)
+symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE CRCL COIN XAU QQQ
+         ONDO CRV ETHFI ZRO SUI AERO)
 root="data/lighter_daily"
 mkdir -p "$root"
 
