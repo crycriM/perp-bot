@@ -73,7 +73,7 @@ def fetch_capture_funding(capture_dir: Path,
     for coin in summary["symbols"]:
         market_id = DEFAULT_SYMBOLS[coin]
         # Pad by an hour each side; the endpoint's end bound is exclusive.
-        rates = parse_fundings(fetch(market_id, hours[0] - 3600, hours[-1] + 3600))
+        rates = parse_fundings(fetch(market_id, hours[0] - 3600, hours[-1] + 3600)) if hours else {}
         with (rules_dir / f"{coin}_funding.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["ts", "rate"])
