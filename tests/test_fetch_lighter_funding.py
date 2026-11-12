@@ -98,3 +98,18 @@ def test_missing_settlement_hour_fails_coverage_and_is_not_invented(tmp_path):
     assert summary["missing"] == [{"coin": "ETH", "ts": H + 3600}]
     with (capture / "rules" / "ETH_funding.csv").open() as stream:
         assert [int(r["ts"]) for r in csv.DictReader(stream)] == [H, H + 7200]
+
+
+def test_sub_hour_segment_expects_no_hours_and_fetches_nothing(tmp_path):
+    """A daily segment restarted at 23:20 spans no settlement hour."""
+    capture = tmp_path / "seg"
+    capture.mkdir()
+    (capture / "summary.json").write_text(json.dumps({
+        "symbols": ["ETH"], "started_at_ms": (H + 60) * 1000, "finished_at_ms": (H + 660) * 1000,
+    }))
+
+    def fetch(*_):
+        raise AssertionError("no settlement hour in window; must not fetch")
+
+    summary = fetch_capture_funding(capture, fetch=fetch)
+    assert (summary["passed"], summary["expected_hours"]) == (True, [])
