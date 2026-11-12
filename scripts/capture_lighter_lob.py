@@ -1,6 +1,6 @@
 """Capture read-only Lighter L2 book snapshots and public trades.
 
-Clones the Hyperliquid capture schema (`events.jsonl` with `l2Book` +
+Clones the Hyperliquid capture schema (`events.jsonl.gz` with `l2Book` +
 `trades` records) so `perp_bot.hl_lob.load_lob_capture` and the calibration
 chain run on Lighter data untouched. Market data needs no credentials.
 
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import json
 import time
 from pathlib import Path
@@ -30,7 +31,12 @@ import aiohttp
 
 MAINNET_WS = "wss://mainnet.zklighter.elliot.ai/stream"
 MAINNET_REST = "https://mainnet.zklighter.elliot.ai"
-DEFAULT_SYMBOLS = {"ETH": 0, "BTC": 1, "SOL": 2, "CRCL": 121, "NATGAS": 158}
+DEFAULT_SYMBOLS = {
+    "ETH": 0, "BTC": 1, "SOL": 2, "CRCL": 121, "NATGAS": 158,
+    # 2026-11-12 research universe (public orderBookDetails, all active perps).
+    "NEAR": 10, "AAVE": 27, "ENA": 29, "AVAX": 9, "VVV": 69, "HYPE": 24,
+    "COIN": 109, "XAU": 92, "QQQ": 129,
+}
 PING_INTERVAL_S = 30
 SOCKETS_PER_MARKET = 2
 PROCESSING_QUEUE_SIZE = 10_000
@@ -287,7 +293,7 @@ async def capture(
     global SYMBOL_FOR_MARKET_ID
     SYMBOL_FOR_MARKET_ID = {idx: sym for sym, idx in markets.items()}
     output_dir.mkdir(parents=True, exist_ok=False)
-    stream_path = output_dir / "events.jsonl"
+    stream_path = output_dir / "events.jsonl.gz"
     connections_path = output_dir / "connections.jsonl"
     started_ms = int(time.time() * 1000)
     loop = asyncio.get_running_loop()
@@ -320,7 +326,9 @@ async def capture(
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        with stream_path.open("a") as stream, connections_path.open("a") as connection_log:
+        # ponytail: gzip-6 is ~17x smaller; a killed run leaves a truncated (excluded) segment.
+        with gzip.open(stream_path, "at", compresslevel=6) as stream, \
+                connections_path.open("a") as connection_log:
             last_flush = loop.time()
 
             def write(event: dict, received_at_ms: Optional[int] = None) -> None:

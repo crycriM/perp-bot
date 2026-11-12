@@ -28,8 +28,13 @@ from perp_bot.lob_calibration import _slice_passes, replay_candidate
 LIVE_DD_STOP_FRACTION = 0.01
 
 
+def events_path(capture_dir):
+    gz = capture_dir / "events.jsonl.gz"
+    return gz if gz.exists() else capture_dir / "events.jsonl"
+
+
 async def calibrate_coin(args, coin):
-    data = load_lob_capture(args.capture_dir / "events.jsonl", coin)
+    data = load_lob_capture(events_path(args.capture_dir), coin)
     quality = capture_quality(data)
     result = dict(coin=coin, quality=quality, approved_for_micro_soak=False, selected=None)
     if len(data.books) < 15:
@@ -111,10 +116,10 @@ async def calibrate_coin(args, coin):
 
 async def run(args):
     results = [await calibrate_coin(args, coin) for coin in args.coins]
-    with (args.capture_dir / "events.jsonl").open("rb") as stream:
+    with events_path(args.capture_dir).open("rb") as stream:
         capture_hash = hashlib.file_digest(stream, "sha256").hexdigest()
     return dict(schema_version=2, created_at=time.time(), source_fingerprint=source_fingerprint(), capture_sha256=capture_hash,
-        capture_path=str((args.capture_dir / "events.jsonl").resolve()),
+        capture_path=str(events_path(args.capture_dir).resolve()),
         passed=all(r["approved_for_micro_soak"] for r in results), results=results,
         units="seconds; bps; inventory in nominal quote lots; A per side per second",
         limitations=["Public A is a penetration proxy, not measured own-order fill intensity.",

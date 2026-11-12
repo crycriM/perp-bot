@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 from collections import deque
@@ -104,7 +105,7 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
         books.append(BacktestBook(ts=max(exchange_ts, float(received) / 1000) if received else exchange_ts,
                                   bids=bids, asks=asks, exchange_ts=exchange_ts if received else None))
 
-    with path.open() as stream:
+    with (gzip.open(path, "rt") if path.suffix == ".gz" else path.open()) as stream:
         for line in stream:
             record = json.loads(line)
             channel = record.get("channel")
