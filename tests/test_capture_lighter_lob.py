@@ -61,6 +61,14 @@ def test_resolve_markets_includes_rwa_symbols_and_normalizes_names():
     }
 
 
+def test_resolve_markets_covers_the_2026_11_12_research_universe():
+    # Ids from public orderBookDetails, 2026-11-12 (all status=active, perp).
+    assert resolve_markets(("near", "aave", "ena", "avax", "vvv", "hype", "coin", "xau", "qqq")) == {
+        "NEAR": 10, "AAVE": 27, "ENA": 29, "AVAX": 9, "VVV": 69,
+        "HYPE": 24, "COIN": 109, "XAU": 92, "QQQ": 129,
+    }
+
+
 def test_regular_close_reconnects_immediately_but_failure_backs_off():
     assert _retry_schedule(failed=False, backoff=4) == (0, 1)
     assert _retry_schedule(failed=True, backoff=4) == (4, 8)
@@ -331,3 +339,21 @@ def test_loader_dedupes_on_lighter_trade_id(tmp_path):
     path = tmp_path / "events.jsonl"
     path.write_text("\n".join(json.dumps(r) for r in (book, trades, book2)) + "\n")
     assert len(load_lob_capture(path, "ETH").trades) == 2
+
+
+def test_loader_reads_gzipped_capture(tmp_path):
+    """Multi-week captures write events.jsonl.gz (~17x smaller); replay must not care."""
+    import gzip
+    import json
+    from perp_bot.hl_lob import load_lob_capture
+
+    book = {"channel": "l2Book", "data": {"coin": "ETH", "time": 1000,
+            "levels": [[{"px": "99", "sz": "1"}], [{"px": "101", "sz": "1"}]]}}
+    book2 = {**book, "data": {**book["data"], "time": 3000}}
+    trades = {"channel": "trades", "data": [{"coin": "ETH", "side": "B", "px": 100.0, "sz": 0.1,
+                                             "time": 2000, "tid": 1}]}
+    path = tmp_path / "events.jsonl.gz"
+    with gzip.open(path, "wt") as stream:
+        stream.write("\n".join(json.dumps(r) for r in (book, trades, book2)) + "\n")
+    data = load_lob_capture(path, "ETH")
+    assert (len(data.books), len(data.trades)) == (2, 1)
