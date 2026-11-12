@@ -22,6 +22,7 @@ for seg in $segments; do
     # DONE moves last, so an interrupted transfer is retried on the next run.
     rsync -a --remove-source-files --exclude DONE "$host:$remote_root/$seg/" "$archive/$seg/"
     rsync -a --remove-source-files "$host:$remote_root/$seg/DONE" "$archive/$seg/"
-    ssh -o BatchMode=yes "$host" "rmdir $remote_root/$seg"
+    # Only empty dirs are removed; anything left behind keeps the segment on the box.
+    ssh -o BatchMode=yes "$host" "find $remote_root/$seg -depth -type d -empty -delete"
     echo "$(date -Is) offloaded $seg ($(du -sh "$archive/$seg" | cut -f1))"
 done
