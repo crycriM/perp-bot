@@ -1,0 +1,18 @@
+# Install on info-gw2:
+#   sudo cp scripts/lighter-capture.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now lighter-capture
+# Logs: journalctl -u lighter-capture; segments: data/lighter_daily/
+[Unit]
+Description=Lighter LOB capture in UTC-day segments
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/apps/perp-bot
+ExecStart=/home/ubuntu/apps/perp-bot/scripts/run_lighter_daily_capture.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
