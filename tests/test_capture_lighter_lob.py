@@ -69,6 +69,13 @@ def test_resolve_markets_covers_the_2026_11_12_research_universe():
     }
 
 
+def test_resolve_markets_covers_the_mid_band_extension():
+    # 25th-75th volume-percentile crypto, chosen by the user 2026-11-12.
+    assert resolve_markets(("ondo", "crv", "ethfi", "zro", "sui", "aero")) == {
+        "ONDO": 38, "CRV": 36, "ETHFI": 64, "ZRO": 60, "SUI": 16, "AERO": 65,
+    }
+
+
 def test_regular_close_reconnects_immediately_but_failure_backs_off():
     assert _retry_schedule(failed=False, backoff=4) == (0, 1)
     assert _retry_schedule(failed=True, backoff=4) == (4, 8)
