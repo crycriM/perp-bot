@@ -75,3 +75,23 @@ def test_trade_flow_counts_unique_trades_and_active_minutes(tape):
 def test_each_coin_is_profiled_independently(tape):
     out = profile_capture(tape, bands_bps=(10,))
     assert out["BTC"]["trades"] == 1 and out["BTC"]["samples"] == 0
+
+
+def test_size_spread_equals_touch_spread_when_the_first_level_absorbs_the_size(tape):
+    eth = profile_capture(tape, bands_bps=(10,), notionals=(100,))["ETH"]
+    assert eth["size_spread_bps_p50"] == {"100": pytest.approx(10.0)}
+    assert eth["size_fillable_frac"] == {"100": 1.0}
+
+
+def test_size_spread_walks_into_the_second_level(tape):
+    # $400 buys 2 @100.05 then $199.9 @100.5; sells 2 @99.95 then $200.1 @99.5.
+    avg_ask = 400 / (2 + 199.9 / 100.5)
+    avg_bid = 400 / (2 + 200.1 / 99.5)
+    eth = profile_capture(tape, bands_bps=(10,), notionals=(400,))["ETH"]
+    assert eth["size_spread_bps_p50"]["400"] == pytest.approx((avg_ask - avg_bid) / 100 * 1e4)
+
+
+def test_size_beyond_the_stored_levels_is_unfillable_not_extrapolated(tape):
+    eth = profile_capture(tape, bands_bps=(10,), notionals=(5000,))["ETH"]  # book holds ~$1.2k per side
+    assert eth["size_spread_bps_p50"] == {"5000": None}
+    assert eth["size_fillable_frac"] == {"5000": 0.0}
