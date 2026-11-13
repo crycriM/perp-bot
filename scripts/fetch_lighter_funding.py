@@ -18,6 +18,7 @@ import argparse
 import csv
 import json
 import math
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -64,7 +65,9 @@ def fetch_fundings(market_id: int, start_ts: int, end_ts: int, timeout: float = 
 
 
 def fetch_capture_funding(capture_dir: Path,
-                          fetch: Callable[[int, int, int], Any] = fetch_fundings) -> dict:
+                          fetch: Callable[[int, int, int], Any] = fetch_fundings,
+                          attempts: int = 1, retry_delay_s: float = 120.0,
+                          sleep: Callable[[float], None] = time.sleep) -> dict:
     summary = json.loads((capture_dir / "summary.json").read_text())
     hours = hour_buckets(summary["started_at_ms"] / 1000, summary["finished_at_ms"] / 1000)
     rules_dir = capture_dir / "rules"
@@ -73,7 +76,11 @@ def fetch_capture_funding(capture_dir: Path,
     for coin in summary["symbols"]:
         market_id = DEFAULT_SYMBOLS[coin]
         # Pad by an hour each side; the endpoint's end bound is exclusive.
-        rates = parse_fundings(fetch(market_id, hours[0] - 3600, hours[-1] + 3600)) if hours else {}
+        for attempt in range(attempts if hours else 1):
+            rates = parse_fundings(fetch(market_id, hours[0] - 3600, hours[-1] + 3600)) if hours else {}
+            if all(h in rates for h in hours) or attempt + 1 == attempts:
+                break
+            sleep(retry_delay_s)  # the newest settlement may not be published yet
         with (rules_dir / f"{coin}_funding.csv").open("w", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(["ts", "rate"])
@@ -97,7 +104,8 @@ def fetch_capture_funding(capture_dir: Path,
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture_dir", type=Path)
-    result = fetch_capture_funding(parser.parse_args().capture_dir)
+    # A capture ending on the hour is fetched seconds after it: wait up to ~10 min for the last row.
+    result = fetch_capture_funding(parser.parse_args().capture_dir, attempts=6)
     print(json.dumps(result, indent=2))
     return 0 if result["passed"] else 1
 
