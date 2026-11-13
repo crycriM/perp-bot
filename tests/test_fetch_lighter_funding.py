@@ -113,3 +113,27 @@ def test_sub_hour_segment_expects_no_hours_and_fetches_nothing(tmp_path):
 
     summary = fetch_capture_funding(capture, fetch=fetch)
     assert (summary["passed"], summary["expected_hours"]) == (True, [])
+
+
+def test_hour_not_yet_published_is_retried_then_recovered(tmp_path):
+    """2026-11-13: the daily runner fetched 1 s after midnight; AAVE's 00:00 row appeared later."""
+    capture = _capture(tmp_path, symbols=("ETH",))
+    full = [_row(H + i * 3600, "0.0012") for i in range(3)]
+    replies = iter([_payload(full[:2]), _payload(full)])
+    naps = []
+
+    summary = fetch_capture_funding(capture, fetch=lambda *_: next(replies),
+                                    attempts=3, retry_delay_s=60, sleep=naps.append)
+
+    assert (summary["passed"], summary["missing"], naps) == (True, [], [60])
+
+
+def test_hour_that_never_appears_still_fails_after_the_attempts(tmp_path):
+    capture = _capture(tmp_path, symbols=("ETH",))
+    naps = []
+
+    summary = fetch_capture_funding(capture, fetch=lambda *_: _payload([_row(H, "0.0012")]),
+                                    attempts=3, retry_delay_s=60, sleep=naps.append)
+
+    assert summary["passed"] is False and len(summary["missing"]) == 2
+    assert naps == [60, 60]
