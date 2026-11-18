@@ -23,6 +23,7 @@ import argparse
 import asyncio
 import gzip
 import json
+import signal
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -300,6 +301,16 @@ async def capture(
     started_ms = int(time.time() * 1000)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + duration
+    stopped_early = False
+
+    def request_stop() -> None:
+        # SIGTERM/SIGINT (service restart, reboot, upgrade): end the segment now so the
+        # gzip stream is closed and summary.json is written. Loops poll `deadline` every <=1 s.
+        nonlocal deadline, stopped_early
+        deadline, stopped_early = loop.time(), True
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, request_stop)
     counts = {coin: {"books": 0, "trades": 0} for coin in markets}
     connections = 0
     errors = []
@@ -636,6 +647,7 @@ async def capture(
     summary = {
         "symbols": list(markets),
         "duration_s": duration,
+        "stopped_early": stopped_early,
         "sockets_per_market": sockets_per_market,
         "started_at_ms": started_ms,
         "finished_at_ms": int(time.time() * 1000),
