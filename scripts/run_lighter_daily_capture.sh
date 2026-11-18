@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Continuous Lighter capture for the 2026-11-12 research universe, cut into
-# segments that end at each UTC midnight. After a segment finishes, settled
-# funding is fetched and its logs are moved inside it, then DONE is written;
+# segments that end at each UTC midnight. A finished segment gets settled funding
+# fetched in the background (the next segment starts at once), then DONE;
 # scripts/offload_lighter_captures.sh only moves segments that have DONE.
-# Run under systemd (scripts/lighter-capture.service): after a crash or reboot,
-# the killed segment (no summary.json) is closed as incomplete and a new one starts.
+# Run under systemd (scripts/lighter-capture.service). On SIGTERM (restart,
+# upgrade, reboot) the capture closes its segment cleanly, funding is fetched,
+# and the runner exits. A segment still open at startup is recovered: closed
+# with funding if the capture wrote summary.json, else marked incomplete.
 set -uo pipefail
 
 repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,33 +14,45 @@ cd "$repo_root"
 py="$repo_root/.venv/bin/python"
 symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE CRCL COIN XAU QQQ
          ONDO CRV ETHFI ZRO SUI AERO)
-root="data/lighter_daily"
+root="${LIGHTER_DAILY_ROOT:-data/lighter_daily}"
 mkdir -p "$root"
+stop=0
+trap 'stop=1' TERM INT
 
-close_segment() {  # $1 = segment dir, $2 = status
+finish_segment() {  # $1 = segment dir, $2 = capture status text; runs in the background
+    "$py" scripts/fetch_lighter_funding.py "$1" > "$1.funding.log" 2>&1
+    local funding_rc=$?
     mv -f "$1".*.log "$1"/ 2>/dev/null || true
-    echo "$2" > "$1/DONE"
+    echo "$2 funding_rc=$funding_rc" > "$1/DONE"
+    echo "closed $1: $2 funding_rc=$funding_rc"
 }
 
 for seg in "$root"/lighter_lob_*/; do
     seg="${seg%/}"
-    [ -d "$seg" ] && [ ! -f "$seg/DONE" ] && close_segment "$seg" "incomplete: runner restarted"
+    [ -d "$seg" ] && [ ! -f "$seg/DONE" ] || continue
+    if [ -f "$seg/summary.json" ]; then
+        finish_segment "$seg" "recovered at startup" &
+    else
+        mv -f "$seg".*.log "$seg"/ 2>/dev/null || true
+        echo "incomplete: runner restarted" > "$seg/DONE"
+    fi
 done
 
-while true; do
+while (( ! stop )); do
     now=$(date -u +%s)
     duration=$(( (now / 86400 + 1) * 86400 - now ))
-    if (( duration < 300 )); then sleep "$duration"; continue; fi  # no stub segments
+    if (( duration < 300 )); then sleep "$duration" & wait $!; continue; fi  # no stub segments
     out="$root/lighter_lob_$(date -u -d "@$now" +%Y%m%dT%H%M%S)"
     "$py" scripts/capture_lighter_lob.py "${symbols[@]}" --duration "$duration" \
-        --output "$out" > "$out.capture.log" 2>&1
-    capture_rc=$?
-    "$py" scripts/fetch_lighter_funding.py "$out" > "$out.funding.log" 2>&1
-    funding_rc=$?
-    echo "capture_rc=$capture_rc funding_rc=$funding_rc $out"
+        --output "$out" > "$out.capture.log" 2>&1 &
+    cap_pid=$!
+    capture_rc=0
+    # A trapped signal ends `wait` early while the capture is still closing its segment.
+    while kill -0 "$cap_pid" 2>/dev/null; do wait "$cap_pid"; capture_rc=$?; done
     if [ -d "$out" ]; then
-        close_segment "$out" "capture_rc=$capture_rc funding_rc=$funding_rc"
+        finish_segment "$out" "capture_rc=$capture_rc" &
     fi
     # A capture that dies at once must not spin out empty segments.
-    (( $(date -u +%s) - now < 60 )) && sleep 60
+    if (( ! stop && $(date -u +%s) - now < 60 )); then sleep 60 & wait $!; fi
 done
+wait  # background funding fetches
