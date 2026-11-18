@@ -364,3 +364,38 @@ def test_loader_reads_gzipped_capture(tmp_path):
         stream.write("\n".join(json.dumps(r) for r in (book, trades, book2)) + "\n")
     data = load_lob_capture(path, "ETH")
     assert (len(data.books), len(data.trades)) == (2, 1)
+
+
+def test_sigterm_closes_the_segment_cleanly(tmp_path, monkeypatch):
+    """2026-11-14: a service restart killed the capture mid-gzip (no summary, truncated stream).
+    SIGTERM must end the capture early but leave a closed gzip and a summary."""
+    import asyncio
+    import gzip
+    import os
+    import signal
+    import time
+
+    import aiohttp
+    from capture_lighter_lob import capture
+
+    def refuse(*args, **kwargs):
+        raise aiohttp.ClientConnectionError("offline test")
+
+    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", refuse)
+    previous = signal.signal(signal.SIGTERM, lambda *_: None)  # red state must not kill pytest
+    out = tmp_path / "seg"
+
+    async def run():
+        asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
+        return await asyncio.wait_for(capture({"ETH": 0}, 60, out), timeout=8)
+
+    started = time.monotonic()
+    try:
+        summary = asyncio.run(run())
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    assert time.monotonic() - started < 8
+    assert summary["stopped_early"] is True
+    assert (out / "summary.json").exists()
+    with gzip.open(out / "events.jsonl.gz", "rt") as stream:
+        stream.read()  # raises EOFError if the gzip stream was not closed
