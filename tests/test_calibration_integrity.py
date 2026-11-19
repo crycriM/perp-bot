@@ -232,10 +232,10 @@ class TestCalibrateHoldoutIsolation:
             if start < base + 23:
                 raise AssertionError("train must not be replayed for selection")
             if start > base + 31:                      # holdout slice
-                if half == 16 and len(slice_.trades) > 25:
+                if half == 12 and len(slice_.trades) > 25:
                     return _metrics(100.0)             # bait only exists on holdout
-                return _metrics(2.5 if half == 10 else 1.0)
-            return _metrics(3.0 if half == 10 else 1.0)  # validation slice
+                return _metrics(2.5 if half == 8 else 1.0)
+            return _metrics(3.0 if half == 8 else 1.0)  # validation slice
 
         monkeypatch.setattr(calibrate_hl_lob, "replay_candidate", fake_replay)
         monkeypatch.setattr(calibrate_hl_lob, "capture_quality", lambda data: _good_quality())
@@ -249,11 +249,25 @@ class TestCalibrateHoldoutIsolation:
         return asyncio.run(calibrate_hl_lob.calibrate_coin(
             _args(env["tmp"], env["rules"]), "SOL"))
 
+    def test_fixed_grid_is_the_frozen_protocol_grid_with_effective_distances(self, env):
+        """Protocol v1 (2026-11-19): {3,4,6,8,12} bps per side; quotes can sit no closer than
+        maker fee + min edge, so intended points below that floor collapse and run once."""
+        result = self._run(env)
+        floor = result["policy"]["min_edge_bps"] + result["policy"]["maker_fee_bps"]
+        assert 3 < floor < 6  # test fixture: sigma 1 bps/sqrt(s) puts the floor between grid points
+        fixed = [r for r in result["candidates"] if r["parameters"]["pricing_model"] == "fixed"]
+        intended = {r["parameters"]["fixed_half_spread_bps"] for r in fixed} | set(result["skipped_grid_points"])
+        assert intended == {3, 4, 6, 8, 12}
+        effective = [r["effective_half_spread_bps"] for r in fixed]
+        assert effective == [max(r["parameters"]["fixed_half_spread_bps"], floor) for r in fixed]
+        assert len(set(effective)) == len(effective)          # no duplicate replays
+        assert result["skipped_grid_points"] == [4]           # 3 and 4 both floor at `floor`; 3 is kept
+
     def test_selection_uses_validation_only_and_evaluates_holdout_once(self, env):
         result = self._run(env)
-        assert result["selected"]["parameters"]["fixed_half_spread_bps"] == 10
+        assert result["selected"]["parameters"]["fixed_half_spread_bps"] == 8
         holdout = {(s, h) for s, h in env["calls"] if s > env["base"] + 31}
-        assert holdout and all(h == 10 for _, h in holdout)
+        assert holdout and all(h == 8 for _, h in holdout)
         starts = {s for s, _ in env["calls"] if s > env["base"] + 31}
         assert len(starts) == 1                        # one holdout window only
         assert sum(1 for s, _ in env["calls"] if s > env["base"] + 31) == 2  # normal+stress
