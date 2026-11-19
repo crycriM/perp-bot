@@ -27,6 +27,10 @@ from perp_bot.lob_calibration import _slice_passes, replay_candidate
 # candidate could pass screening yet be force-stopped on day one.
 LIVE_DD_STOP_FRACTION = 0.01
 
+# Fixed quote distance from mid, bps per side (Lighter research protocol v1, 2026-11-19).
+# Quotes sit no closer than maker fee + min edge, so points under that floor collapse.
+FIXED_GRID_BPS = (3, 4, 6, 8, 12)
+
 
 def events_path(capture_dir):
     gz = capture_dir / "events.jsonl.gz"
@@ -76,8 +80,15 @@ async def calibrate_coin(args, coin):
         price_tick=float(rules["price_tick"]), start_equity=args.start_equity,
         tick_s=.25, decision_interval_s=args.decision_interval_s,
         quote_refresh_s=5, max_position_multiple=5, funding=funding)
-    candidates = [dict(pricing_model="fixed", gamma=.02, kappa=estimate["kappa_per_bps"],
-                       fixed_half_spread_bps=half) for half in (6, 10, 16, 24)]
+    floor = common_policy["maker_fee_bps"] + common_policy["min_edge_bps"]
+    candidates, skipped_grid_points, seen_effective = [], [], set()
+    for half in FIXED_GRID_BPS:
+        if max(half, floor) in seen_effective:  # same executable quote as a closer grid point
+            skipped_grid_points.append(half)
+            continue
+        seen_effective.add(max(half, floor))
+        candidates.append(dict(pricing_model="fixed", gamma=.02, kappa=estimate["kappa_per_bps"],
+                               fixed_half_spread_bps=half))
     candidates += [dict(pricing_model="glft", gamma=gamma, kappa=estimate["kappa_per_bps"],
         arrival_rate_per_s=estimate["arrival_rate_per_s"] * factor,
         sigma_bps_sqrt_s=estimate["sigma_bps_sqrt_s"])
@@ -92,7 +103,9 @@ async def calibrate_coin(args, coin):
                                       policy=policy | {"risk": risk}, **common)
     rows = []
     for params in candidates:
-        rows.append(dict(parameters=params, validation=await replay(validation, params)))
+        effective = max(params["fixed_half_spread_bps"], floor) if params["pricing_model"] == "fixed" else None
+        rows.append(dict(parameters=params, effective_half_spread_bps=effective,
+                         validation=await replay(validation, params)))
     eligible = [r for r in rows
                 if _slice_passes(r["validation"], args.min_fills, LIVE_DD_STOP_FRACTION)]
     # Do not inspect additional holdouts hoping to rescue a failed candidate.
@@ -107,6 +120,7 @@ async def calibrate_coin(args, coin):
                 and stress["max_drawdown"] < LIVE_DD_STOP_FRACTION
                 and stress["max_initial_margin_fraction"] < .5)
     result.update(selected=selected, candidates=rows, policy=common_policy,
+        skipped_grid_points=skipped_grid_points,
         approved_for_micro_soak=approved, regime_stop=False, toxic_markout_bps=-1,
         update_interval=args.decision_interval_s, quote_refresh_interval=5,
         max_market_data_age_s=2, start_equity=args.start_equity, max_position_multiple=5,
