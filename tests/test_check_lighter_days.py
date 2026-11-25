@@ -1,0 +1,77 @@
+"""Daily validity ledger: Protocol v1 'valid market-day' with Erratum 2; holdout days stay untouched."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from check_lighter_days import build_ledger  # noqa: E402
+
+
+def _segment(root, name, hours=24.0, passed=True, unrecovered=0, integrity=(), funding=True, summary=True,
+             done=True):
+    seg = root / f"lighter_lob_{name}"
+    (seg / "rules").mkdir(parents=True)
+    if summary:
+        (seg / "summary.json").write_text(json.dumps({
+            "passed": passed, "started_at_ms": 0, "finished_at_ms": int(hours * 3.6e6),
+            "duration_s": 86400, "integrity_failures": list(integrity),
+            "connection_stats": {"ETH": {"unrecovered_gaps": unrecovered}}}))
+    if funding is not None:
+        (seg / "rules" / "funding_summary.json").write_text(json.dumps({"passed": funding}))
+    if done:
+        (seg / "DONE").write_text("capture_rc=0\n")
+    return seg
+
+
+def _run(root):
+    calls = []
+
+    def profiler(seg):
+        calls.append(seg.name)
+        (seg / "liquidity_profile.json").write_text("{}")
+
+    return {r["day"]: r for r in build_ledger(root, profiler)}, calls
+
+
+def test_verdicts_follow_protocol_and_erratum_2(tmp_path):
+    _segment(tmp_path, "20261113T000200")
+    _segment(tmp_path, "20261114T000207", summary=False)           # incomplete first segment
+    _segment(tmp_path, "20261114T063713", hours=17.4)
+    _segment(tmp_path, "20261119T000007", hours=0.01)              # passed restart stub
+    _segment(tmp_path, "20261119T000041", hours=23.9)
+    _segment(tmp_path, "20261120T000001", hours=19.0)              # duration_s still says 24 h
+    _segment(tmp_path, "20261122T000001", passed=False)
+    _segment(tmp_path, "20261123T000001", funding=False)
+    _segment(tmp_path, "20261124T000002", unrecovered=1)
+    _segment(tmp_path, "20261125T000001", integrity=["x"])
+    days, calls = _run(tmp_path)
+    assert {d: r["valid"] for d, r in days.items()} == {
+        "2026-11-13": True, "2026-11-14": False, "2026-11-19": True, "2026-11-20": False,
+        "2026-11-22": False, "2026-11-23": False, "2026-11-24": False, "2026-11-25": False}
+    assert "no summary" in days["2026-11-14"]["reason"]
+    assert days["2026-11-19"]["hours"] == 23.91
+    assert "lighter_lob_20261119T000007" not in calls             # stubs are not profiled
+    assert "lighter_lob_20261114T000207" not in calls
+    assert "lighter_lob_20261113T000200" in calls
+
+
+def test_profiles_once_and_ignores_unfinished_segments(tmp_path):
+    _segment(tmp_path, "20261113T000200")
+    _segment(tmp_path, "20261115T000011", done=False)              # still being transferred
+    _, first = _run(tmp_path)
+    days, second = _run(tmp_path)
+    assert first == ["lighter_lob_20261113T000200"] and second == []
+    assert list(days) == ["2026-11-13"]
+
+
+def test_holdout_and_pre_discovery_days_are_never_touched(tmp_path):
+    for name in ("20261112T150513", "20261204T000001", "20261210T000001"):
+        seg = _segment(tmp_path, name)
+        (seg / "summary.json").write_text("not json: reading this would raise")
+    (tmp_path / "lighter_lob_loadtest_20261112T144220").mkdir()
+    days, calls = _run(tmp_path)
+    assert days == {} and calls == []
