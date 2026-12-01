@@ -119,6 +119,7 @@ class BasketRebalancer:
             imbalance = 0.0
             equity = 0.0
             gross = 0.0
+            current_initial_margin = 0.0
             projected_initial_margin = 0.0
             bad_input: str | None = None
             for cfg in cfgs:
@@ -130,6 +131,7 @@ class BasketRebalancer:
                 equity = acct_equity
                 gross += abs(position) * price
                 leverage = max(float(getattr(cfg, "leverage", 1)), 1.0)
+                current_initial_margin += abs(position) * price / leverage
                 projected_initial_margin += abs(cfg.target_inventory) * price / leverage
                 drift = position - cfg.target_inventory
                 imbalance += drift * price
@@ -157,11 +159,11 @@ class BasketRebalancer:
             margin_budget = equity * (
                 self.cfg.max_gross_notional_multiple / self.cfg.reference_leverage
             )
-            # A correction that reduces gross exposure is always useful even
+            # A correction that reduces required initial margin is always useful even
             # if the already-open book is above the configured margin budget.
-            # Only block a correction that would add exposure and require more
-            # initial margin than the account's buffered collateral allows.
-            if projected_gross > gross and projected_initial_margin > margin_budget:
+            # Only block a correction that would increase required initial margin
+            # above what the account's buffered collateral allows.
+            if projected_initial_margin > current_initial_margin and projected_initial_margin > margin_budget:
                 logger.warning(
                     f"{account_id}: capacity guard — projected initial margin "
                     f"${projected_initial_margin:.2f} exceeds "

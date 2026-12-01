@@ -27,21 +27,6 @@ def _slice_passes(metrics: dict, min_fills: int,
     )
 
 
-def candidate_passes(train: dict, oos: dict, min_fills: int) -> bool:
-    return _slice_passes(train, min_fills) and _slice_passes(oos, min_fills)
-
-
-def rank_candidate(candidate: dict) -> tuple[float, float, float, float]:
-    """Prefer robust edge, then lower toxicity/drawdown, then total edge."""
-    train, oos = candidate["train"], candidate["oos"]
-    return (
-        min(train["net_edge_bps"], oos["net_edge_bps"]),
-        -max(train["markout_ratio"], oos["markout_ratio"]),
-        -max(train["max_drawdown"], oos["max_drawdown"]),
-        train["net_edge_bps"] + oos["net_edge_bps"],
-    )
-
-
 async def replay_candidate(
     data: LobReplayData,
     *,

@@ -34,7 +34,7 @@ load_dotenv(REPO_ROOT / ".env")
 from basket_config import get_basket_configs  # noqa: E402  (scripts-local)
 
 from perp_bot.rebalancer import BasketRebalancer, RebalanceConfig  # noqa: E402
-from perp_bot.rebalancer_feeds import hl_position_provider, hl_price_provider  # noqa: E402
+from perp_bot.rebalancer_feeds import hl_cycle_providers  # noqa: E402
 
 
 def _account_address(account_id: str) -> str:
@@ -85,10 +85,11 @@ async def run(args) -> int:
     async def never_send(intent):
         raise RuntimeError("shadow run attempted to send an intent")
 
+    pos_provider, price_provider, reset_cycle = hl_cycle_providers(info, addresses)
     rb = BasketRebalancer(
         configs=configs,
-        position_provider=hl_position_provider(info, addresses),
-        price_provider=hl_price_provider(info),
+        position_provider=pos_provider,
+        price_provider=price_provider,
         intent_sender=intent_sender or never_send,
         cfg=RebalanceConfig(cycle_interval_s=args.interval_s),
         decision_log_path=log_path,
@@ -102,6 +103,7 @@ async def run(args) -> int:
     cycle = 0
     while args.cycles == 0 or cycle < args.cycles:
         cycle += 1
+        reset_cycle()
         by_account = rb._account_configs()
         for account_id in by_account:
             imbalance, equity = await rb.compute_imbalance(account_id)
