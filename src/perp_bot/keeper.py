@@ -87,8 +87,8 @@ class Keeper:
         self._pnl = PnLLedger(venue=config.exchange, symbol=config.coin)
         self._seen_fill_ids: set[str] = set()
         self._recorded_fills: list[Fill] = []
-        self._recorded_funding: list[tuple[float, float, float, float]] = []
         self._reconcile_offset: float = 0.0
+        self._reconcile_offsets: list[tuple[float, float, float]] = []
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._equity = 0.0
         self._seen_positive_equity = False
@@ -125,24 +125,28 @@ class Keeper:
         if self._last_funding_ts is not None:
             dt = ts - self._last_funding_ts
             fraction = dt / self.config.funding_interval_s
-            self._recorded_funding.append((ts, rate, mid, fraction))
             self._pnl.on_funding(ts, rate, mid, dt=fraction)
         self._last_funding_ts = ts
 
     def _rebuild_pnl_ledger(self) -> None:
-        """Rebuild PnL ledger from recorded fills, funding, and any remaining reconcile offset."""
+        """Rebuild fill attribution while retaining already-accrued cash events."""
         fresh = PnLLedger(venue=self.config.exchange, symbol=self.config.coin)
-        for f in self._recorded_fills:
-            fresh.on_fill(f)
-        if abs(self._reconcile_offset) >= 1e-12 and self._mid_history:
-            ts, mid = self._mid_history[-1]
-            side = "buy" if self._reconcile_offset > 0 else "sell"
-            fresh.on_fill(Fill(
-                ts=ts, side=side, price=mid, size=abs(self._reconcile_offset),
-                mid_at_fill=mid, label="reconcile",
-            ))
-        for ts, rate, mid, fraction in self._recorded_funding:
-            fresh.on_funding(ts, rate, mid, dt=fraction)
+        fills = list(self._recorded_fills)
+        fills.extend(
+            Fill(ts=ts, side="buy" if signed > 0 else "sell", price=mid,
+                 size=abs(signed), mid_at_fill=mid, label="reconcile")
+            for ts, mid, signed in self._reconcile_offsets if abs(signed) >= 1e-12
+        )
+        for fill in sorted(fills, key=lambda item: item.ts):
+            fresh.on_fill(fill)
+        # Funding and other cash events were already accrued against the position
+        # known at each snapshot. Replaying all of them for a rare fill correction
+        # both changes history and makes fill handling O(number of market snapshots).
+        cash_flows = [flow for flow in self._pnl.cash_flows if flow.channel != "fee"]
+        cash_totals = {key: value for key, value in self._pnl._cash_totals.items()
+                       if key != "fee"}
+        fresh.cash_flows.extend(cash_flows)
+        fresh._cash_totals.update(cash_totals)
         if self._mid_history:
             ts, mid = self._mid_history[-1]
             fresh.mark(ts, mid)
@@ -175,15 +179,23 @@ class Keeper:
                         fee=fee, mid_at_fill=mid_at_fill)
         self._recorded_fills.append(fill_obj)
         delta = size if side == "buy" else -size
-        # If a prior snapshot already reconciled this position change ahead of the
-        # fill event, absorb the overlap instead of double-counting inventory or
-        # leaving a synthetic reconcile fill in the PnL ledger.
-        if self._reconcile_offset != 0.0 and (delta * self._reconcile_offset > 0):
-            absorbed_mag = min(abs(delta), abs(self._reconcile_offset))
-            absorbed = absorbed_mag if delta > 0 else -absorbed_mag
-            self._reconcile_offset -= absorbed
-            if abs(self._reconcile_offset) < 1e-12:
-                self._reconcile_offset = 0.0
+        # A reconciliation later than the fill timestamp can represent a snapshot
+        # that won the race. Older/equal startup adoption is not a pending fill.
+        remaining = delta
+        absorbed = 0.0
+        reconciles = []
+        for reconcile_ts, reconcile_mid, signed in self._reconcile_offsets:
+            if reconcile_ts > ts and (remaining * signed > 0) and abs(remaining) > 1e-12:
+                amount = min(abs(remaining), abs(signed))
+                applied = amount if signed > 0 else -amount
+                signed -= applied
+                remaining -= applied
+                absorbed += applied
+            if abs(signed) >= 1e-12:
+                reconciles.append((reconcile_ts, reconcile_mid, signed))
+        self._reconcile_offsets = reconciles
+        self._reconcile_offset = sum(signed for _, _, signed in reconciles)
+        if abs(absorbed) >= 1e-12:
             self._inventory.position += (delta - absorbed)
             self._rebuild_pnl_ledger()
         else:
@@ -236,6 +248,7 @@ class Keeper:
                         f"opms={opms_position} — reconciling {gap:+.6f} at mid={mid}")
         side = "buy" if gap > 0 else "sell"
         self._reconcile_offset += gap
+        self._reconcile_offsets.append((ts, mid, gap))
         self._pnl.on_fill(Fill(ts=ts, side=side, price=mid, size=abs(gap),
                                 mid_at_fill=mid, label="reconcile"))
 
