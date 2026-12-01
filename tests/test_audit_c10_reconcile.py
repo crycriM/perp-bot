@@ -94,6 +94,12 @@ async def test_snapshot_ahead_fill_does_not_replay_funding_while_absorbing():
     for ts in range(1000, 2001):
         keeper._accrue_funding(float(ts), 0.001, 100.0)
 
+    class NoFundingRescan(list):
+        def __iter__(self):
+            raise AssertionError("fill reconciliation must not iterate funding cash flows")
+
+    keeper._pnl.cash_flows = NoFundingRescan(keeper._pnl.cash_flows)
+
     await keeper._on_snapshot({"ts": 2001.0, "mid": 100.0})
     keeper._reconcile_pnl_position(10.0)
     await keeper._on_fill({
@@ -102,4 +108,4 @@ async def test_snapshot_ahead_fill_does_not_replay_funding_while_absorbing():
     })
 
     assert keeper._pnl.position == pytest.approx(10.0)
-    assert keeper.pnl_explain().funding_pnl == pytest.approx(0.0)
+    assert keeper._pnl.explain(include_events=False).funding_pnl == pytest.approx(0.0)
