@@ -1,0 +1,101 @@
+"""Regression tests for Audit #2 (price/time provenance) and Audit #3 (startup equity admission)."""
+
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+
+from mm_core.risk_policy import Decision
+from perp_bot.config import PerpPairConfig
+from perp_bot.keeper import Keeper
+from perp_bot.opms_client import Position
+
+
+@pytest.mark.asyncio
+async def test_keeper_uses_latest_mid_after_rest_await():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    cfg.risk.regime_stop = False
+    cfg.fixed_half_spread_bps = 20.0
+    client = AsyncMock()
+    client.send_intent = AsyncMock()
+
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    now = time.time()
+    await keeper._on_snapshot({"ts": now, "mid": 100.0})
+
+    async def _slow_positions():
+        # Newer mid arrives while REST get_positions is in flight
+        await keeper._on_snapshot({"ts": now + 0.5, "mid": 105.0})
+        return {"BTC": Position(coin="BTC", position=0.0, equity=1000.0, margin_available=1000.0)}
+
+    client.get_positions.side_effect = _slow_positions
+
+    await keeper._tick()
+
+    assert client.send_intent.await_count == 1
+    intent = client.send_intent.call_args[0][0]
+    assert intent.quote is not None
+    assert (intent.quote.bid_price + intent.quote.ask_price) / 2 == pytest.approx(105.0, abs=0.5)
+
+
+@pytest.mark.asyncio
+async def test_keeper_rejects_stale_source_timestamp_even_when_just_received():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=10.0)
+    cfg.risk.regime_stop = False
+    client = AsyncMock()
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.0, equity=1000.0, margin_available=1000.0),
+    }
+    client.send_intent = AsyncMock()
+
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": time.time() - 3600.0, "mid": 100.0})
+
+    await keeper._tick()
+
+    assert keeper._last_decision == Decision.STOP_QUOTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("regime_stop", [True, False])
+@pytest.mark.parametrize("equity", [0.0, -5.0])
+async def test_keeper_fails_closed_on_nonpositive_startup_equity(regime_stop, equity):
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    cfg.risk.regime_stop = regime_stop
+    client = AsyncMock()
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.0, equity=equity, margin_available=0.0),
+    }
+    client.send_intent = AsyncMock()
+
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": time.time(), "mid": 100.0})
+
+    await keeper._tick()
+
+    assert keeper._last_decision == Decision.STOP_QUOTING
+    if client.send_intent.await_count:
+        assert client.send_intent.call_args[0][0].quote is None
+
+
+@pytest.mark.asyncio
+async def test_keeper_preserves_emergency_exit_after_confirmed_positive_peak_loss():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    client.send_intent = AsyncMock()
+
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    now = time.time()
+    await keeper._on_snapshot({"ts": now, "mid": 100.0})
+
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.1, equity=1000.0, margin_available=1000.0),
+    }
+    await keeper._tick()
+
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.1, equity=0.0, margin_available=0.0),
+    }
+    await keeper._tick()
+
+    assert keeper._last_decision == Decision.EMERGENCY_EXIT
