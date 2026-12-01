@@ -163,7 +163,7 @@ def score_archive(archive: Path, minimum_days: int = MIN_VALID_DAYS) -> dict[str
             if not match:
                 continue
             day = "-".join(match.groups())
-            if FIRST_DAY <= day <= LAST_DAY and day in valid_days:
+            if FIRST_DAY <= day <= LAST_DAY and day in valid_days and (segment / "DONE").exists():
                 segments_by_day.setdefault(day, []).append(segment)
 
     raw_daily: dict[str, list[dict[str, Any]]] = {}

@@ -52,18 +52,13 @@ def _write_segment(
     (rules / "funding_summary.json").write_text(json.dumps({"passed": True}))
     if profile_span_s is not None:
         profile = {
-            "markets": {
-                "ETH": {
-                    "span_s": profile_span_s,
-                    "samples": 100 if profile_span_s > 0 else 0,
-                    "median_spread_bps": s5_bps,
-                    "spread_5k_bps": s5_bps,
-                    "fillable_frac_5k": fillable_5k,
-                    "notional_5k": {
-                        "median_cost_bps": s5_bps,
-                        "fillable_frac": fillable_5k,
-                    },
-                }
+            "ETH": {
+                "span_h": profile_span_s / 3600.0,
+                "samples": 100 if profile_span_s > 0 else 0,
+                "size_spread_bps_p50": {"5000": s5_bps},
+                "size_fillable_frac": {"5000": fillable_5k},
+                "spread_bps_p50": s5_bps / 2.0,
+                "trades_usd_per_hour": 6000.0,
             }
         }
         (seg / "liquidity_profile.json").write_text(json.dumps(profile))
@@ -127,6 +122,6 @@ def test_audit_c11_scorer_ignores_segments_without_done_marker(tmp_path):
         done=False,
         s5_bps=8.0,
     )
-    score = slm.score_archive(tmp_path)
+    score = slm.score_archive(tmp_path, minimum_days=1)
     eth = score["markets"]["ETH"]
-    assert eth["s5_bps_median"] == pytest.approx(2.0)
+    assert eth["s5_bps"] == pytest.approx(2.0)

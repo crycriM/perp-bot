@@ -69,7 +69,12 @@ def fetch_capture_funding(capture_dir: Path,
                           attempts: int = 1, retry_delay_s: float = 120.0,
                           sleep: Callable[[float], None] = time.sleep) -> dict:
     summary = json.loads((capture_dir / "summary.json").read_text())
-    hours = hour_buckets(summary["started_at_ms"] / 1000, summary["finished_at_ms"] / 1000)
+    start_ts = summary["started_at_ms"] / 1000
+    end_ts = summary["finished_at_ms"] / 1000
+    duration_s = summary.get("duration_s")
+    if isinstance(duration_s, (int, float)) and duration_s > 0:
+        end_ts = min(end_ts, start_ts + float(duration_s))
+    hours = hour_buckets(start_ts, end_ts)
     rules_dir = capture_dir / "rules"
     rules_dir.mkdir(exist_ok=True)
     missing = []

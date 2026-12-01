@@ -22,6 +22,32 @@ MIN_HOURS = 20.0
 SEGMENT = re.compile(r"lighter_lob_(\d{4})(\d\d)(\d\d)T\d{6}")
 
 
+def _observed_hours(segment: Path, summary: dict) -> float:
+    """Prefer observed usable book span from liquidity_profile.json or summary over wall time."""
+    profile_path = segment / "liquidity_profile.json"
+    if profile_path.exists():
+        try:
+            profile = json.loads(profile_path.read_text())
+            if isinstance(profile, dict) and profile:
+                spans_h = []
+                for m in profile.values():
+                    if isinstance(m, dict) and "span_h" in m:
+                        samples = m.get("samples")
+                        if samples is not None and int(samples) <= 0:
+                            spans_h.append(0.0)
+                        else:
+                            spans_h.append(float(m["span_h"]))
+                if spans_h:
+                    return max(0.0, min(spans_h))
+                return 0.0
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    obs = summary.get("observed_book_hours")
+    if isinstance(obs, dict) and obs:
+        return max(0.0, min(float(v) for v in obs.values()))
+    return max(0.0, (summary["finished_at_ms"] - summary["started_at_ms"]) / 3.6e6)
+
+
 def _judge(segment: Path) -> tuple[float, list[str]]:
     """Observed hours and the reasons this segment spoils its day."""
     try:
@@ -38,7 +64,7 @@ def _judge(segment: Path) -> tuple[float, list[str]]:
     funding = segment / "rules" / "funding_summary.json"
     if not (funding.exists() and json.loads(funding.read_text())["passed"]):
         bad.append("funding")
-    return (s["finished_at_ms"] - s["started_at_ms"]) / 3.6e6, bad
+    return _observed_hours(segment, s), bad
 
 
 def _profile(segment: Path) -> None:

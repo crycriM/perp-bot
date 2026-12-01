@@ -640,6 +640,14 @@ async def capture(
             if backfill_tasks:
                 await asyncio.gather(*backfill_tasks)
 
+            # Account for any terminal all-socket outage still open at capture end
+            for coin, started in gap_started_ms.items():
+                if started is not None:
+                    connection_stats[coin]["unrecovered_gaps"] += 1
+                    failure = f"{coin}: terminal all-socket outage (started_ms={started})"
+                    integrity_failures.append(failure)
+                    log_connection(coin, "integrity_failure", error=failure)
+
     fault_verified = (
         fault_after_s is None
         or (fault_triggered and _fault_verified(connection_stats, sockets_per_market))
@@ -666,6 +674,7 @@ async def capture(
             "verified": fault_verified,
         },
         "passed": (not integrity_failures
+                   and not any(c["unrecovered_gaps"] > 0 for c in connection_stats.values())
                    and fault_verified
                    and all(v["books"] > 0 and v["trades"] > 0 for v in counts.values())),
         "events_path": str(stream_path.resolve()),
