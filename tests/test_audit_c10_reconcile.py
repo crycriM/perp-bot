@@ -40,9 +40,9 @@ async def test_snapshot_ahead_of_fill_does_not_inflate_turnover_pnl_or_inventory
     b = keeper.pnl_explain()
     assert keeper._inventory.position == pytest.approx(1.0)
     assert keeper._pnl.position == pytest.approx(1.0)
-    assert b.realized == pytest.approx(0.0)
-    assert b.unrealized == pytest.approx(20.0)
-    assert b.total == pytest.approx(20.0)
+    assert b.realized_pnl == pytest.approx(0.0)
+    assert b.unrealized_pnl == pytest.approx(20.0)
+    assert b.total_pnl == pytest.approx(20.0)
     assert sum(f.price * f.size for f in b.fills) == pytest.approx(100.0)
 
 

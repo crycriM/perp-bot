@@ -85,6 +85,10 @@ class Keeper:
         self.intent_transform: Callable[[Decision, ExecIntent | None, float, float], ExecIntent | None] | None = None
         self._markout = MarkoutTracker(horizons=(10.0, 30.0, 60.0))
         self._pnl = PnLLedger(venue=config.exchange, symbol=config.coin)
+        self._seen_fill_ids: set[str] = set()
+        self._recorded_fills: list[Fill] = []
+        self._recorded_funding: list[tuple[float, float, float, float]] = []
+        self._reconcile_offset: float = 0.0
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._equity = 0.0
         self._seen_positive_equity = False
@@ -121,8 +125,28 @@ class Keeper:
         if self._last_funding_ts is not None:
             dt = ts - self._last_funding_ts
             fraction = dt / self.config.funding_interval_s
+            self._recorded_funding.append((ts, rate, mid, fraction))
             self._pnl.on_funding(ts, rate, mid, dt=fraction)
         self._last_funding_ts = ts
+
+    def _rebuild_pnl_ledger(self) -> None:
+        """Rebuild PnL ledger from recorded fills, funding, and any remaining reconcile offset."""
+        fresh = PnLLedger(venue=self.config.exchange, symbol=self.config.coin)
+        for f in self._recorded_fills:
+            fresh.on_fill(f)
+        if abs(self._reconcile_offset) >= 1e-12 and self._mid_history:
+            ts, mid = self._mid_history[-1]
+            side = "buy" if self._reconcile_offset > 0 else "sell"
+            fresh.on_fill(Fill(
+                ts=ts, side=side, price=mid, size=abs(self._reconcile_offset),
+                mid_at_fill=mid, label="reconcile",
+            ))
+        for ts, rate, mid, fraction in self._recorded_funding:
+            fresh.on_funding(ts, rate, mid, dt=fraction)
+        if self._mid_history:
+            ts, mid = self._mid_history[-1]
+            fresh.mark(ts, mid)
+        self._pnl = fresh
 
     async def _on_fill(self, data):
         ts = data.get("ts", time.time())
@@ -137,14 +161,36 @@ class Keeper:
                 or price <= 0 or size <= 0):
             logger.error(f"Dropping malformed fill: {data!r}")
             return
+        fill_id = data.get("fill_id") or data.get("trade_id") or data.get("id")
+        if fill_id is not None:
+            key = str(fill_id)
+            if key in self._seen_fill_ids:
+                logger.debug(f"Ignoring duplicate fill {key}")
+                return
+            self._seen_fill_ids.add(key)
+
         mid_at_fill = self._mid_history[-1][1] if self._mid_history else price
         self._markout.on_fill(ts, side, price, size)
-        self._pnl.on_fill(Fill(ts=ts, side=side, price=price, size=size,
-                                fee=fee, mid_at_fill=mid_at_fill))
+        fill_obj = Fill(ts=ts, side=side, price=price, size=size,
+                        fee=fee, mid_at_fill=mid_at_fill)
+        self._recorded_fills.append(fill_obj)
         delta = size if side == "buy" else -size
-        # Keep fills reflected between ticks; OPMS resnapshot remains authoritative,
-        # while the HB controller uses this as its last-known fallback on errors.
-        self._inventory.position += delta
+        # If a prior snapshot already reconciled this position change ahead of the
+        # fill event, absorb the overlap instead of double-counting inventory or
+        # leaving a synthetic reconcile fill in the PnL ledger.
+        if self._reconcile_offset != 0.0 and (delta * self._reconcile_offset > 0):
+            absorbed_mag = min(abs(delta), abs(self._reconcile_offset))
+            absorbed = absorbed_mag if delta > 0 else -absorbed_mag
+            self._reconcile_offset -= absorbed
+            if abs(self._reconcile_offset) < 1e-12:
+                self._reconcile_offset = 0.0
+            self._inventory.position += (delta - absorbed)
+            self._rebuild_pnl_ledger()
+        else:
+            self._pnl.on_fill(fill_obj)
+            # Keep fills reflected between ticks; OPMS resnapshot remains authoritative,
+            # while the HB controller uses this as its last-known fallback on errors.
+            self._inventory.position += delta
         logger.info(f"Fill: {side} {size} @ {price}, pos={self._inventory.position}")
 
     async def _on_error(self, error):
@@ -189,6 +235,7 @@ class Keeper:
         logger.warning(f"PnL ledger position drift: local={self._pnl.position} "
                         f"opms={opms_position} — reconciling {gap:+.6f} at mid={mid}")
         side = "buy" if gap > 0 else "sell"
+        self._reconcile_offset += gap
         self._pnl.on_fill(Fill(ts=ts, side=side, price=mid, size=abs(gap),
                                 mid_at_fill=mid, label="reconcile"))
 
