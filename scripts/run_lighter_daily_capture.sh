@@ -40,11 +40,12 @@ done
 
 while (( ! stop )); do
     now=$(date -u +%s)
-    duration=$(( (now / 86400 + 1) * 86400 - now ))
+    planned_end=$(( (now / 86400 + 1) * 86400 ))
+    duration=$(( planned_end - now ))
     if (( duration < 300 )); then sleep "$duration" & wait $!; continue; fi  # no stub segments
     out="$root/lighter_lob_$(date -u -d "@$now" +%Y%m%dT%H%M%S)"
     "$py" scripts/capture_lighter_lob.py "${symbols[@]}" --duration "$duration" \
-        --output "$out" > "$out.capture.log" 2>&1 &
+        --planned-end-ts "$planned_end" --output "$out" > "$out.capture.log" 2>&1 &
     cap_pid=$!
     capture_rc=0
     # A trapped signal ends `wait` early while the capture is still closing its segment.

@@ -291,6 +291,7 @@ async def capture(
     markets: dict[str, int], duration: float, output_dir: Path,
     sockets_per_market: int = SOCKETS_PER_MARKET,
     fault_after_s: Optional[float] = None, fault_duration_s: float = 3,
+    planned_end_ts: Optional[float] = None,
 ) -> dict:
     _validate_fault_window(duration, fault_after_s, fault_duration_s)
     global SYMBOL_FOR_MARKET_ID
@@ -332,6 +333,8 @@ async def capture(
     ready_sockets = {coin: set() for coin in markets}
     ever_ready = {coin: False for coin in markets}
     gap_started_ms = {coin: None for coin in markets}
+    last_book_ms: dict[str, Optional[int]] = {coin: None for coin in markets}
+    observed_book_s: dict[str, float] = {coin: 0.0 for coin in markets}
     fault_active = asyncio.Event()
     fault_triggered = False
     backfill_tasks: set[asyncio.Task] = set()
@@ -352,6 +355,13 @@ async def capture(
                     stream.flush()
                     last_flush = loop.time()
                 _count_message(counts, event)
+                if event.get("channel") == "l2Book" and isinstance(event.get("data"), dict):
+                    book_coin = event["data"].get("coin")
+                    if book_coin in observed_book_s:
+                        prev = last_book_ms[book_coin]
+                        if prev is not None and received_at_ms > prev:
+                            observed_book_s[book_coin] += min((received_at_ms - prev) / 1000.0, 60.0)
+                        last_book_ms[book_coin] = received_at_ms
 
             def log_connection(coin: str, event: str, socket_id: Optional[int] = None,
                                **details: Any) -> None:
@@ -659,6 +669,10 @@ async def capture(
         "sockets_per_market": sockets_per_market,
         "started_at_ms": started_ms,
         "finished_at_ms": int(time.time() * 1000),
+        "planned_end_ts": planned_end_ts,
+        "observed_book_hours": {
+            coin: round(sec / 3600.0, 4) for coin, sec in observed_book_s.items()
+        },
         "connections": connections,
         "connection_stats": connection_stats,
         "connection_events_path": str(connections_path.resolve()),
@@ -690,6 +704,8 @@ def main() -> int:
     )
     parser.add_argument("--duration", type=float, default=3600.0)
     parser.add_argument("--minutes", type=float, default=None)
+    parser.add_argument("--planned-end-ts", type=float, default=None,
+                        help="absolute UTC epoch cutoff for this capture segment")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--fault-after", type=float,
                         help="seconds before one controlled all-socket public-feed gap")
@@ -712,6 +728,7 @@ def main() -> int:
     summary = asyncio.run(capture(
         markets, duration, output,
         fault_after_s=args.fault_after, fault_duration_s=args.fault_duration,
+        planned_end_ts=args.planned_end_ts,
     ))
     print(json.dumps(summary, indent=2))
     return 0 if summary["passed"] else 1

@@ -71,6 +71,9 @@ def fetch_capture_funding(capture_dir: Path,
     summary = json.loads((capture_dir / "summary.json").read_text())
     start_ts = summary["started_at_ms"] / 1000
     end_ts = summary["finished_at_ms"] / 1000
+    planned_end_ts = summary.get("planned_end_ts")
+    if isinstance(planned_end_ts, (int, float)) and planned_end_ts > start_ts:
+        end_ts = min(end_ts, float(planned_end_ts))
     duration_s = summary.get("duration_s")
     if isinstance(duration_s, (int, float)) and duration_s > 0:
         end_ts = min(end_ts, start_ts + float(duration_s))

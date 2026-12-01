@@ -86,13 +86,14 @@ def build_ledger(archive: Path, profiler=_profile) -> list[dict]:
         total, reasons, unprofiled = 0.0, [], []
         for segment in segments:
             hours, bad = _judge(segment)
-            total += hours
-            reasons += [f"{segment.name[-6:]}: {r}" for r in bad]
             if hours >= 1.0 and not (segment / "liquidity_profile.json").exists():
                 try:
                     profiler(segment)
+                    hours, bad = _judge(segment)
                 except Exception as exc:  # one broken tape must not hide the other days
                     unprofiled.append(f"{segment.name[-6:]}: profile failed ({exc!r})")
+            total += hours
+            reasons += [f"{segment.name[-6:]}: {r}" for r in bad]
         if total < MIN_HOURS:
             reasons.append(f"book time {total:.1f} h < {MIN_HOURS:.0f} h")
         rows.append({"day": day, "valid": not reasons, "hours": round(total, 2),
