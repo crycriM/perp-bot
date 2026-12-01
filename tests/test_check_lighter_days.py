@@ -134,6 +134,23 @@ def test_legacy_coverage_counts_expected_market_with_no_book_events(tmp_path):
     assert cld._observed_hours(segment, summary) == 0.0
 
 
+def test_legacy_coverage_includes_summary_symbol_missing_from_connection_stats(tmp_path):
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261128T120001", hours=1.0)
+    summary = json.loads((segment / "summary.json").read_text())
+    summary["symbols"] = ["ETH", "SOL"]
+    summary["finished_at_ms"] = 3600 * 1000
+    (segment / "summary.json").write_text(json.dumps(summary))
+    (segment / "events.jsonl").write_text(json.dumps({
+        "received_at_ms": 0, "channel": "l2Book", "data": {"coin": "ETH"},
+    }) + "\n" + json.dumps({
+        "received_at_ms": 1000, "channel": "l2Book", "data": {"coin": "ETH"},
+    }) + "\n")
+
+    assert cld._event_book_hours(segment, summary) == 0.0
+
+
 def test_legacy_coverage_cache_is_reused_only_for_unchanged_tape(tmp_path, monkeypatch):
     import gzip
     import check_lighter_days as cld
