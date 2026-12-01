@@ -1,6 +1,7 @@
 """Regression tests for Audit #1: Keeper & OpmsClient flat vs missing/absent account contract."""
 
 from unittest.mock import AsyncMock, MagicMock
+import time
 
 import pytest
 
@@ -69,4 +70,30 @@ async def test_keeper_healthy_flat_position_adopts_equity_and_margin_and_clears_
     assert keeper._inventory.position == 0.0
     assert keeper._equity == 100.0
     assert keeper._margin_available == 100.0
+    assert keeper._last_decision != Decision.EMERGENCY_EXIT
+
+
+@pytest.mark.asyncio
+async def test_connected_hyperliquid_flat_response_is_adopted_by_keeper():
+    cfg = PerpPairConfig(coin="ETH", max_market_data_age_s=60.0)
+    client = OpmsClient(
+        "http://opms", "ws://opms", "hyperliquid", "ETH", cfg, account_id="main"
+    )
+    session = MagicMock()
+    session.closed = False
+    session.get = lambda url: _json_resp(
+        {"venue": "hyperliquid", "coin": "ETH", "side": "long", "quantity": "0",
+         "entry_price": "0", "unrealized_pnl": "0", "margin_available": "250"}
+        if "/positions/" in url else {"equity": "300"}
+    )
+    client._session = session
+    client.send_intent = AsyncMock()
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": time.time(), "mid": 3000.0})
+
+    await keeper._tick()
+
+    assert keeper._inventory.position == pytest.approx(0.0)
+    assert keeper._equity == pytest.approx(300.0)
+    assert keeper._margin_available == pytest.approx(250.0)
     assert keeper._last_decision != Decision.EMERGENCY_EXIT

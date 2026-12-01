@@ -225,6 +225,7 @@ async def test_fills_ws_loop_filters_by_symbol_and_account():
             "price": 100.0,
             "size": 0.5,
             "fee": 0.1,
+            "fill_id": "order-1:0.5",
         },
     }
     msg_other_account = MagicMock(type=aiohttp.WSMsgType.TEXT)
@@ -252,17 +253,18 @@ async def test_fills_ws_loop_filters_by_symbol_and_account():
             "fee": 0.3,
         },
     }
-    msg_other_symbol = MagicMock(type=aiohttp.WSMsgType.TEXT)
-    msg_other_symbol.json.return_value = {
+    msg_base_symbol = MagicMock(type=aiohttp.WSMsgType.TEXT)
+    msg_base_symbol.json.return_value = {
         "type": "fill",
         "data": {
-            "coin": "ETH-USD",
+            "coin": "BTC",
             "account_id": "default",
             "ts": 4.0,
             "side": "sell",
             "price": 103.0,
             "size": 0.9,
             "fee": 0.4,
+            "fill_id": "order-2:0.9",
         },
     }
     msg_close = MagicMock(type=aiohttp.WSMsgType.CLOSED)
@@ -274,7 +276,7 @@ async def test_fills_ws_loop_filters_by_symbol_and_account():
             msg_match,
             msg_other_account,
             msg_missing_account,
-            msg_other_symbol,
+            msg_base_symbol,
             msg_close,
         ])
     )
@@ -305,6 +307,14 @@ async def test_fills_ws_loop_filters_by_symbol_and_account():
         "price": 100.0,
         "size": 0.5,
         "fee": 0.1,
+        "fill_id": "order-1:0.5",
+    }, {
+        "ts": 4.0,
+        "side": "sell",
+        "price": 103.0,
+        "size": 0.9,
+        "fee": 0.4,
+        "fill_id": "order-2:0.9",
     }]
 
 
