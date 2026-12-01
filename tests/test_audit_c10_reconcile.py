@@ -109,3 +109,47 @@ async def test_snapshot_ahead_fill_does_not_replay_funding_while_absorbing():
 
     assert keeper._pnl.position == pytest.approx(10.0)
     assert keeper._pnl.explain(include_events=False).funding_pnl == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_startup_adoption_is_not_absorbed_when_opms_fill_clock_is_behind_market_clock():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": 100_000.0, "mid": 100.0})
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=1.0, equity=1000.0, margin_available=1000.0),
+    }
+    await keeper._tick()
+
+    await keeper._on_snapshot({"ts": 100_001.0, "mid": 110.0})
+    await keeper._on_fill({
+        "ts": 96_401.0, "side": "buy", "price": 110.0, "size": 0.1, "fee": 0.0,
+        "fill_id": "cet-utc-buy",
+    })
+
+    assert keeper._pnl.position == pytest.approx(1.1)
+    assert keeper.pnl_explain().total_pnl == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_absorbed_fill_fee_is_added_once_and_existing_fee_is_preserved():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": 2000.0, "mid": 100.0})
+    await keeper._on_fill({
+        "ts": 2000.0, "side": "buy", "price": 100.0, "size": 0.1, "fee": 0.25,
+        "fill_id": "prior-fee",
+    })
+    await keeper._on_snapshot({"ts": 2001.0, "mid": 100.0})
+    keeper._reconcile_pnl_position(0.6)
+    await keeper._on_fill({
+        "ts": 2000.5, "side": "buy", "price": 100.0, "size": 0.5, "fee": 0.25,
+        "fill_id": "absorbed-fee",
+    })
+
+    breakdown = keeper.pnl_explain()
+    assert breakdown.position == pytest.approx(0.6)
+    assert breakdown.fee_pnl == pytest.approx(-0.5)
+    assert sum(fill.fee for fill in breakdown.fills) == pytest.approx(0.5)

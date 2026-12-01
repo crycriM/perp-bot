@@ -113,3 +113,22 @@ def test_old_segment_recomputes_book_coverage_from_events(tmp_path):
     }))
 
     assert cld._observed_hours(segment, summary) == pytest.approx(2.0, abs=0.002)
+
+
+def test_legacy_coverage_counts_expected_market_with_no_book_events(tmp_path):
+    import gzip
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261128T000001", hours=24.0)
+    summary = json.loads((segment / "summary.json").read_text())
+    summary["connection_stats"]["SOL"] = {"unrecovered_gaps": 0}
+    summary["finished_at_ms"] = 24 * 3600 * 1000
+    (segment / "summary.json").write_text(json.dumps(summary))
+    with gzip.open(segment / "events.jsonl.gz", "wt") as stream:
+        for second in range(24 * 3600 + 1):
+            record = {"received_at_ms": second * 1000, "channel": "l2Book",
+                      "data": {"coin": "ETH"}}
+            stream.write(json.dumps(record) + "\n")
+
+    assert cld._event_book_hours(segment, summary) == 0.0
+    assert cld._observed_hours(segment, summary) == 0.0
