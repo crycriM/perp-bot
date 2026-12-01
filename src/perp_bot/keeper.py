@@ -300,7 +300,11 @@ class Keeper:
             avg_markout = self._markout.avg_markout_bps(30.0)
             if math.isfinite(self._equity) and self._equity > 0:
                 self._seen_positive_equity = True
-            if (not math.isfinite(self._equity) or self._equity <= 0) and not self._seen_positive_equity:
+            startup_equity_stop = (
+                (not math.isfinite(self._equity) or self._equity <= 0)
+                and not self._seen_positive_equity
+            )
+            if startup_equity_stop:
                 decision = Decision.STOP_QUOTING
                 urgency = URGENCY[Decision.STOP_QUOTING]
                 gate = self._risk.last_regime_gate
@@ -329,7 +333,7 @@ class Keeper:
                 reason = f"stale market data {effective_age_s:.1f}s > {max_age}s"
 
             intent = self._actuate(decision, urgency, ts, mid, regime)
-            if stale and intent is not None:
+            if (stale or startup_equity_stop) and intent is not None:
                 intent = dataclasses.replace(intent, target_inventory=self._inventory.position)
             if self.intent_transform is not None:
                 intent = self.intent_transform(decision, intent, self._inventory.position, mid)
@@ -497,7 +501,7 @@ def build_intent(
         # nontrivial stop target: zero net USDC is a basket, not a leg, goal.
         return ExecIntent(
             venue=config.exchange, coin=coin, account_id=config.account_id,
-            target_inventory=pos,
+            target_inventory=0.0 if q_target == 0 else pos,
             current_inventory=pos,
             quote=None,
             urgency=urgency,
