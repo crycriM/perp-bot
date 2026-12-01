@@ -65,7 +65,7 @@ async def test_keeper_fails_closed_on_nonpositive_startup_equity(regime_stop, eq
     cfg.risk.regime_stop = regime_stop
     client = AsyncMock()
     client.get_positions.return_value = {
-        "BTC": Position(coin="BTC", position=0.0, equity=equity, margin_available=0.0),
+        "BTC": Position(coin="BTC", position=0.1, equity=equity, margin_available=0.0),
     }
     client.send_intent = AsyncMock()
 
@@ -76,7 +76,9 @@ async def test_keeper_fails_closed_on_nonpositive_startup_equity(regime_stop, eq
 
     assert keeper._last_decision == Decision.STOP_QUOTING
     if client.send_intent.await_count:
-        assert client.send_intent.call_args[0][0].quote is None
+        intent = client.send_intent.call_args[0][0]
+        assert intent.quote is None
+        assert intent.target_inventory == pytest.approx(0.1)
 
 
 @pytest.mark.asyncio
