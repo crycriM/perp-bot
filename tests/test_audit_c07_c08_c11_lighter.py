@@ -183,3 +183,16 @@ def test_audit_c08_delayed_start_with_planned_end_ts_does_not_spill_across_midni
     assert int(midnight_end) + 3600 not in res.get("hours", [])
     csv_lines = (seg / "rules" / "ETH_funding.csv").read_text().strip().splitlines()
     assert len(csv_lines) == 25  # header + 24 hours, NOT 25 hours
+
+
+def test_invalid_planned_end_does_not_fall_back_to_process_finish(tmp_path):
+    seg = _write_segment(
+        tmp_path, "lighter_lob_20261115T000000", started_ms=1_000_000,
+        finished_ms=86_401_000, duration_s=86400.0,
+    )
+    summary = json.loads((seg / "summary.json").read_text())
+    summary["planned_end_ts"] = summary["started_at_ms"] / 1000 - 1
+    (seg / "summary.json").write_text(json.dumps(summary))
+
+    with pytest.raises(ValueError, match="planned_end_ts"):
+        flf.fetch_capture_funding(seg, fetch=lambda *_: {"code": 200, "fundings": []})
