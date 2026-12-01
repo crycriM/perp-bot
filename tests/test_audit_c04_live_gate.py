@@ -94,6 +94,7 @@ async def test_keeper_stops_before_gate_cleanup_can_run():
             events.append("keeper_task_ended")
 
     task = asyncio.create_task(keep_running())
+    await asyncio.sleep(0)
     await gate.stop_keeper(KeeperStub(), task)
     events.append("cleanup")
 
