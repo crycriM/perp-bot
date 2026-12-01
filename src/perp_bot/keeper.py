@@ -497,7 +497,7 @@ def build_intent(
         # nontrivial stop target: zero net USDC is a basket, not a leg, goal.
         return ExecIntent(
             venue=config.exchange, coin=coin, account_id=config.account_id,
-            target_inventory=0.0 if q_target == 0 else pos,
+            target_inventory=pos,
             current_inventory=pos,
             quote=None,
             urgency=urgency,
