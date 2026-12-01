@@ -138,15 +138,14 @@ class Keeper:
             for ts, mid, signed in self._reconcile_offsets if abs(signed) >= 1e-12
         )
         for fill in sorted(fills, key=lambda item: item.ts):
-            fresh.on_fill(fill)
-        # Funding and other cash events were already accrued against the position
-        # known at each snapshot. Replaying all of them for a rare fill correction
-        # both changes history and makes fill handling O(number of market snapshots).
-        cash_flows = [flow for flow in self._pnl.cash_flows if flow.channel != "fee"]
-        cash_totals = {key: value for key, value in self._pnl._cash_totals.items()
-                       if key != "fee"}
-        fresh.cash_flows.extend(cash_flows)
-        fresh._cash_totals.update(cash_totals)
+            replay = Fill(ts=fill.ts, side=fill.side, price=fill.price, size=fill.size,
+                          mid_at_fill=fill.mid_at_fill, label=fill.label)
+            fresh.on_fill(replay)
+            fresh.fills[-1].fee = fill.fee
+        # Cash events already reflect the position observed at each snapshot.
+        # Reuse their history and totals; fill fees are represented by fills above.
+        fresh.cash_flows = self._pnl.cash_flows
+        fresh._cash_totals.update(self._pnl._cash_totals)
         if self._mid_history:
             ts, mid = self._mid_history[-1]
             fresh.mark(ts, mid)
