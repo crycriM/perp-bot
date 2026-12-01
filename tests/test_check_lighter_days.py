@@ -151,14 +151,15 @@ def test_legacy_coverage_includes_summary_symbol_missing_from_connection_stats(t
     assert cld._event_book_hours(segment, summary) == 0.0
 
 
-def test_legacy_coverage_cache_is_reused_only_for_unchanged_tape(tmp_path, monkeypatch):
+def test_legacy_coverage_does_not_write_into_archive_segment(tmp_path):
     import gzip
     import check_lighter_days as cld
 
     segment = _segment(tmp_path, "20261129T000001", hours=1.0)
     summary = json.loads((segment / "summary.json").read_text())
-    (segment / "events.jsonl.gz").write_bytes(b"")
     summary["finished_at_ms"] = 4000
+    summary["connection_stats"]["SOL"] = {"unrecovered_gaps": 0}
+    (segment / "summary.json").write_text(json.dumps(summary))
     with gzip.open(segment / "events.jsonl.gz", "wt") as stream:
         for coin in ("ETH", "SOL"):
             for second in (0, 1, 2):
@@ -166,15 +167,16 @@ def test_legacy_coverage_cache_is_reused_only_for_unchanged_tape(tmp_path, monke
                     "received_at_ms": second * 1000, "channel": "l2Book",
                     "data": {"coin": coin},
                 }) + "\n")
-    summary["connection_stats"]["SOL"] = {"unrecovered_gaps": 0}
 
-    first = cld._event_book_hours(segment, summary)
-    monkeypatch.setattr(cld.gzip, "open", lambda *_a, **_kw: (_ for _ in ()).throw(
-        AssertionError("unchanged event tape should use cached coverage")))
-    second = cld._event_book_hours(segment, summary)
+    before_seg = sorted(p.name for p in segment.iterdir())
+    before_root = sorted(p.name for p in tmp_path.iterdir())
+    hours = cld._event_book_hours(segment, summary)
+    cld.build_ledger(tmp_path, profiler=lambda _seg: None)
 
-    assert first == pytest.approx(4.0 / 3600.0)
-    assert second == first
+    assert hours == pytest.approx(4.0 / 3600.0)
+    assert not (segment / ".book_coverage.json").exists()
+    assert sorted(p.name for p in segment.iterdir()) == before_seg
+    assert sorted(p.name for p in tmp_path.iterdir()) == before_root
 
 
 def test_book_silence_does_not_spoil_otherwise_qualifying_market_day(tmp_path):
