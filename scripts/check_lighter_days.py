@@ -21,7 +21,6 @@ from lighter_liquidity_profile import BANDS_BPS, NOTIONALS, profile_capture
 FIRST_DAY, LAST_DAY = "2026-11-13", "2026-12-03"  # discovery; do not extend into the holdout
 MIN_HOURS = 20.0
 MAX_BOOK_GAP_S = 5.0
-BOOK_COVERAGE_CACHE = ".book_coverage.json"
 SEGMENT = re.compile(r"lighter_lob_(\d{4})(\d\d)(\d\d)T\d{6}")
 
 
@@ -38,17 +37,6 @@ def _event_book_coverage(segment: Path, summary: dict) -> dict[str, float] | Non
     if path is None:
         return None
     markets = _expected_markets(summary)
-    stat = path.stat()
-    cache_path = segment / BOOK_COVERAGE_CACHE
-    cache_key = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-                 "markets": sorted(markets)}
-    try:
-        cached = json.loads(cache_path.read_text())
-        if cached.get("source") == cache_key and isinstance(cached.get("hours"), dict):
-            return {coin: max(0.0, float(cached["hours"].get(coin, 0.0)))
-                    for coin in markets}
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        pass
     opener = gzip.open if path.suffix == ".gz" else open
     previous: dict[str, int] = {}
     covered: dict[str, float] = {coin: 0.0 for coin in markets}
@@ -74,14 +62,7 @@ def _event_book_coverage(segment: Path, summary: dict) -> dict[str, float] | Non
             tail = (finished - last) / 1000.0
             if 0 < tail <= MAX_BOOK_GAP_S:
                 covered[coin] = covered.get(coin, 0.0) + tail
-    hours = {coin: seconds / 3600.0 for coin, seconds in covered.items()}
-    try:
-        partial = cache_path.with_suffix(cache_path.suffix + ".part")
-        partial.write_text(json.dumps({"source": cache_key, "hours": hours}, sort_keys=True))
-        partial.replace(cache_path)
-    except OSError:
-        pass  # The cache only saves rescans; scoring must still work without it.
-    return hours
+    return {coin: seconds / 3600.0 for coin, seconds in covered.items()}
 
 
 def _event_book_hours(segment: Path, summary: dict) -> float | None:
