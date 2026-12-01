@@ -6,6 +6,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from check_lighter_days import build_ledger  # noqa: E402
@@ -75,3 +77,39 @@ def test_holdout_and_pre_discovery_days_are_never_touched(tmp_path):
     (tmp_path / "lighter_lob_loadtest_20261112T144220").mkdir()
     days, calls = _run(tmp_path)
     assert days == {} and calls == []
+
+
+def test_profile_span_cannot_override_observed_book_hours(tmp_path):
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261126T000001", hours=23.5)
+    summary = json.loads((segment / "summary.json").read_text())
+    summary["observed_book_hours"] = {"ETH": 2.0}
+    (segment / "summary.json").write_text(json.dumps(summary))
+    (segment / "liquidity_profile.json").write_text(json.dumps({
+        "ETH": {"span_h": 23.5, "samples": 100},
+    }))
+
+    assert cld._observed_hours(segment, summary) == 2.0
+
+
+def test_old_segment_recomputes_book_coverage_from_events(tmp_path):
+    import gzip
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261127T000001", hours=24.0)
+    event_path = segment / "events.jsonl.gz"
+    with gzip.open(event_path, "wt") as stream:
+        for second in range(2 * 3600 + 1):
+            record = {"received_at_ms": second * 1000, "channel": "l2Book",
+                      "data": {"coin": "ETH"}}
+            stream.write(json.dumps(record) + "\n")
+        record = {"received_at_ms": int(23.5 * 3600 * 1000), "channel": "l2Book",
+                  "data": {"coin": "ETH"}}
+        stream.write(json.dumps(record) + "\n")
+    summary = json.loads((segment / "summary.json").read_text())
+    (segment / "liquidity_profile.json").write_text(json.dumps({
+        "ETH": {"span_h": 23.5, "samples": 100},
+    }))
+
+    assert cld._observed_hours(segment, summary) == pytest.approx(2.0014, abs=0.002)
