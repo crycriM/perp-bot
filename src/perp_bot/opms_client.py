@@ -96,6 +96,13 @@ class OpmsClient:
                f"?account_id={self.account_id}")
         async with session.get(url) as resp:
             if resp.status == 404:
+                try:
+                    data = await resp.json()
+                except Exception:
+                    data = {}
+                detail = str(data.get("detail", "") if isinstance(data, dict) else data)
+                if "account not found" in detail.lower():
+                    raise RuntimeError(f"position request failed (404): {data}")
                 self._positions = {}
                 return self._positions
             data = await resp.json()

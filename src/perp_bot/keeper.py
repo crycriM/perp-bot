@@ -225,11 +225,9 @@ class Keeper:
 
             positions = await self.client.get_positions()
             self._apply_positions(positions)
-            if positions.get(coin) is None:
-                self._equity = 1.0
-                self._margin_available = fail_closed_margin_available(
-                    None,
-                    source=f"missing OPMS position snapshot for {coin}",
+            if not positions or positions.get(coin) is None:
+                raise RuntimeError(
+                    f"Missing authoritative OPMS position snapshot for {coin}"
                 )
 
             prices = [p for _, p in self._mid_history]
