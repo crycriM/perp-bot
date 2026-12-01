@@ -112,4 +112,4 @@ def test_old_segment_recomputes_book_coverage_from_events(tmp_path):
         "ETH": {"span_h": 23.5, "samples": 100},
     }))
 
-    assert cld._observed_hours(segment, summary) == pytest.approx(2.0014, abs=0.002)
+    assert cld._observed_hours(segment, summary) == pytest.approx(2.0, abs=0.002)
