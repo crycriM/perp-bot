@@ -94,6 +94,7 @@ async def test_snapshot_ahead_fill_does_not_replay_funding_while_absorbing():
     for ts in range(1000, 2001):
         keeper._accrue_funding(float(ts), 0.001, 100.0)
 
+    await keeper._on_snapshot({"ts": 2001.0, "mid": 100.0})
     keeper._reconcile_pnl_position(10.0)
     await keeper._on_fill({
         "ts": 1999.0, "side": "buy", "price": 100.0, "size": 10.0, "fee": 0.0,
