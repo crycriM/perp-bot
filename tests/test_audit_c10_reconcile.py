@@ -133,6 +133,24 @@ async def test_startup_adoption_is_not_absorbed_when_opms_fill_clock_is_behind_m
 
 
 @pytest.mark.asyncio
+async def test_delayed_fill_is_absorbed_after_snapshot_even_when_opms_clock_is_ahead():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    keeper = Keeper(AsyncMock(), cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": 3000.0, "mid": 100.0})
+    keeper._position_snapshot_seen = True  # this is a runtime reconcile, not startup adoption
+    await keeper._on_snapshot({"ts": 3001.0, "mid": 100.0})
+    keeper._reconcile_pnl_position(1.0)
+
+    await keeper._on_snapshot({"ts": 3002.0, "mid": 101.0})
+    await keeper._on_fill({
+        "ts": 3003.0, "side": "buy", "price": 100.0, "size": 1.0, "fee": 0.0,
+        "fill_id": "delayed-after-snapshot",
+    })
+
+    assert keeper._pnl.position == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
 async def test_absorbed_fill_fee_is_added_once_and_existing_fee_is_preserved():
     cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
     client = AsyncMock()
