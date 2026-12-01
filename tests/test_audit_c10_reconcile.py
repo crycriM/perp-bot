@@ -61,3 +61,44 @@ async def test_duplicate_fill_id_is_ignored():
     assert keeper._inventory.position == pytest.approx(1.0)
     assert keeper._pnl.position == pytest.approx(1.0)
     assert len(keeper.pnl_explain().fills) == 1
+
+
+@pytest.mark.asyncio
+async def test_startup_adoption_basis_survives_later_real_fill():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    t0 = time.time()
+    await keeper._on_snapshot({"ts": t0, "mid": 100.0})
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=1.0, equity=1000.0, margin_available=1000.0),
+    }
+    await keeper._tick()
+
+    await keeper._on_snapshot({"ts": t0 + 1.0, "mid": 110.0})
+    await keeper._on_fill({
+        "ts": t0 + 1.0, "side": "buy", "price": 110.0, "size": 0.1, "fee": 0.0,
+        "fill_id": "new-buy",
+    })
+
+    assert keeper._pnl.position == pytest.approx(1.1)
+    assert keeper.pnl_explain().total_pnl == pytest.approx(10.0)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ahead_fill_does_not_replay_funding_while_absorbing():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0, funding_interval_s=3600.0)
+    client = AsyncMock()
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": 1000.0, "mid": 100.0})
+    for ts in range(1000, 2001):
+        keeper._accrue_funding(float(ts), 0.001, 100.0)
+
+    keeper._reconcile_pnl_position(10.0)
+    await keeper._on_fill({
+        "ts": 1999.0, "side": "buy", "price": 100.0, "size": 10.0, "fee": 0.0,
+        "fill_id": "snapshot-ahead-buy",
+    })
+
+    assert keeper._pnl.position == pytest.approx(10.0)
+    assert keeper.pnl_explain().funding_pnl == pytest.approx(0.0)
