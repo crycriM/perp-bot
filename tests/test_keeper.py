@@ -562,7 +562,7 @@ async def test_keeper_reconciles_pnl_ledger_position_on_drift():
 
     assert keeper._pnl.position == pytest.approx(3.0)
     b = keeper.pnl_explain()
-    assert any(f.label == "reconcile" for f in b.fills)
+    assert any(f.label == "adoption" for f in b.fills)
 
 
 def test_widen_size_keeps_venue_minimum_notional():
