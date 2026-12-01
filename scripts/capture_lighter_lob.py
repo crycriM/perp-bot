@@ -43,6 +43,7 @@ DEFAULT_SYMBOLS = {
 PING_INTERVAL_S = 30
 SOCKETS_PER_MARKET = 2
 PROCESSING_QUEUE_SIZE = 10_000
+MAX_BOOK_GAP_S = 5.0
 BACKFILL_PAGE_LIMIT = 100
 MAX_BACKFILL_PAGES = 20
 
@@ -115,6 +116,21 @@ async def _fetch_gap_trades(session: Any, market_id: int,
 def _validate_fault_window(duration: float, after: Optional[float], gap: float) -> None:
     if after is not None and (after <= 0 or gap <= 0 or after + gap >= duration):
         raise ValueError("fault window must be positive and end before the capture deadline")
+
+
+def _capture_duration(duration: float, planned_end_ts: Optional[float], now_ts: float) -> float:
+    if planned_end_ts is None:
+        return duration
+    remaining = planned_end_ts - now_ts
+    if remaining <= 0:
+        raise ValueError("planned_end_ts must be in the future")
+    return min(duration, remaining)
+
+
+def _book_silence_failure(coin: str, last_book_ms: Optional[int], now_ms: int) -> Optional[str]:
+    if last_book_ms is not None and (now_ms - last_book_ms) / 1000.0 > MAX_BOOK_GAP_S:
+        return f"{coin}: book feed silent for {(now_ms - last_book_ms) / 1000.0:.1f}s"
+    return None
 
 
 def _fault_verified(stats: dict[str, dict], sockets_per_market: int) -> bool:
@@ -293,6 +309,7 @@ async def capture(
     fault_after_s: Optional[float] = None, fault_duration_s: float = 3,
     planned_end_ts: Optional[float] = None,
 ) -> dict:
+    duration = _capture_duration(duration, planned_end_ts, time.time())
     _validate_fault_window(duration, fault_after_s, fault_duration_s)
     global SYMBOL_FOR_MARKET_ID
     SYMBOL_FOR_MARKET_ID = {idx: sym for sym, idx in markets.items()}
@@ -300,6 +317,7 @@ async def capture(
     stream_path = output_dir / "events.jsonl.gz"
     connections_path = output_dir / "connections.jsonl"
     started_ms = int(time.time() * 1000)
+    duration = _capture_duration(duration, planned_end_ts, started_ms / 1000.0)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + duration
     stopped_early = False
@@ -335,6 +353,7 @@ async def capture(
     gap_started_ms = {coin: None for coin in markets}
     last_book_ms: dict[str, Optional[int]] = {coin: None for coin in markets}
     observed_book_s: dict[str, float] = {coin: 0.0 for coin in markets}
+    book_silence_failed: set[str] = set()
     fault_active = asyncio.Event()
     fault_triggered = False
     backfill_tasks: set[asyncio.Task] = set()
@@ -360,7 +379,13 @@ async def capture(
                     if book_coin in observed_book_s:
                         prev = last_book_ms[book_coin]
                         if prev is not None and received_at_ms > prev:
-                            observed_book_s[book_coin] += min((received_at_ms - prev) / 1000.0, 60.0)
+                            gap_s = (received_at_ms - prev) / 1000.0
+                            observed_book_s[book_coin] += min(gap_s, MAX_BOOK_GAP_S)
+                            failure = _book_silence_failure(book_coin, prev, received_at_ms)
+                            if failure and book_coin not in book_silence_failed:
+                                book_silence_failed.add(book_coin)
+                                integrity_failures.append(failure)
+                                log_connection(book_coin, "integrity_failure", error=failure)
                         last_book_ms[book_coin] = received_at_ms
 
             def log_connection(coin: str, event: str, socket_id: Optional[int] = None,
@@ -655,6 +680,13 @@ async def capture(
                 if started is not None:
                     connection_stats[coin]["unrecovered_gaps"] += 1
                     failure = f"{coin}: terminal all-socket outage (started_ms={started})"
+                    integrity_failures.append(failure)
+                    log_connection(coin, "integrity_failure", error=failure)
+            finished_ms = int(time.time() * 1000)
+            for coin, last_book in last_book_ms.items():
+                failure = _book_silence_failure(coin, last_book, finished_ms)
+                if failure and coin not in book_silence_failed:
+                    book_silence_failed.add(coin)
                     integrity_failures.append(failure)
                     log_connection(coin, "integrity_failure", error=failure)
 
