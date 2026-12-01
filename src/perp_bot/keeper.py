@@ -88,7 +88,10 @@ class Keeper:
         self._seen_fill_ids: set[str] = set()
         self._recorded_fills: list[Fill] = []
         self._reconcile_offset: float = 0.0
-        self._reconcile_offsets: list[tuple[float, float, float]] = []
+        self._reconcile_offsets: list[tuple[float, float, float, int, bool]] = []
+        self._fill_sequence = 0
+        self._position_snapshot_seen = False
+        self._reconcile_observer = None
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._equity = 0.0
         self._seen_positive_equity = False
@@ -134,8 +137,10 @@ class Keeper:
         fills = list(self._recorded_fills)
         fills.extend(
             Fill(ts=ts, side="buy" if signed > 0 else "sell", price=mid,
-                 size=abs(signed), mid_at_fill=mid, label="reconcile")
-            for ts, mid, signed in self._reconcile_offsets if abs(signed) >= 1e-12
+                 size=abs(signed), mid_at_fill=mid,
+                 label="adoption" if baseline else "reconcile")
+            for ts, mid, signed, _, baseline in self._reconcile_offsets
+            if abs(signed) >= 1e-12
         )
         for fill in sorted(fills, key=lambda item: item.ts):
             replay = Fill(ts=fill.ts, side=fill.side, price=fill.price, size=fill.size,
@@ -156,7 +161,8 @@ class Keeper:
         side = data.get("side")
         price = data.get("price")
         size = data.get("size")
-        fee = data.get("fee", 0.0)
+        fee = data.get("fee")
+        fee = 0.0 if fee is None else fee
         # Position is re-read from OPMS every tick, so dropping a bad fill is safe;
         # guessing its side/price/size is not.
         if (side not in ("buy", "sell")
@@ -172,6 +178,8 @@ class Keeper:
                 return
             self._seen_fill_ids.add(key)
 
+        self._fill_sequence += 1
+
         mid_at_fill = self._mid_history[-1][1] if self._mid_history else price
         self._markout.on_fill(ts, side, price, size)
         fill_obj = Fill(ts=ts, side=side, price=price, size=size,
@@ -183,20 +191,24 @@ class Keeper:
         remaining = delta
         absorbed = 0.0
         reconciles = []
-        for reconcile_ts, reconcile_mid, signed in self._reconcile_offsets:
-            if reconcile_ts > ts and (remaining * signed > 0) and abs(remaining) > 1e-12:
+        for reconcile_ts, reconcile_mid, signed, reconcile_sequence, baseline in self._reconcile_offsets:
+            if (not baseline and reconcile_sequence < self._fill_sequence
+                    and (remaining * signed > 0) and abs(remaining) > 1e-12):
                 amount = min(abs(remaining), abs(signed))
                 applied = amount if signed > 0 else -amount
                 signed -= applied
                 remaining -= applied
                 absorbed += applied
             if abs(signed) >= 1e-12:
-                reconciles.append((reconcile_ts, reconcile_mid, signed))
+                reconciles.append((reconcile_ts, reconcile_mid, signed,
+                                   reconcile_sequence, baseline))
         self._reconcile_offsets = reconciles
-        self._reconcile_offset = sum(signed for _, _, signed in reconciles)
+        self._reconcile_offset = sum(signed for _, _, signed, _, _ in reconciles)
         if abs(absorbed) >= 1e-12:
             self._inventory.position += (delta - absorbed)
             self._rebuild_pnl_ledger()
+            if fee:
+                self._pnl.on_cash_flow("fee", ts, -fee, label="fee")
         else:
             self._pnl.on_fill(fill_obj)
             # Keep fills reflected between ticks; OPMS resnapshot remains authoritative,
@@ -239,6 +251,8 @@ class Keeper:
         reconciling fill sized to close the gap, priced at the last known
         mid — an honest "we don't know what we actually paid" assumption
         that carries zero spread/markout impact of its own."""
+        baseline = not self._position_snapshot_seen and not self._recorded_fills
+        self._position_snapshot_seen = True
         gap = opms_position - self._pnl.position
         if abs(gap) < 1e-12 or not self._mid_history:
             return
@@ -247,9 +261,15 @@ class Keeper:
                         f"opms={opms_position} — reconciling {gap:+.6f} at mid={mid}")
         side = "buy" if gap > 0 else "sell"
         self._reconcile_offset += gap
-        self._reconcile_offsets.append((ts, mid, gap))
-        self._pnl.on_fill(Fill(ts=ts, side=side, price=mid, size=abs(gap),
-                                mid_at_fill=mid, label="reconcile"))
+        self._reconcile_offsets.append((ts, mid, gap, self._fill_sequence, baseline))
+        reconcile_fill = Fill(
+            ts=ts, side=side, price=mid, size=abs(gap), mid_at_fill=mid,
+            label="adoption" if baseline else "reconcile",
+        )
+        self._pnl.on_fill(reconcile_fill)
+        observer = self._reconcile_observer
+        if observer is not None:
+            observer.note_position_reconcile(reconcile_fill, startup=baseline)
 
     async def start(self):
         coin = self.config.coin

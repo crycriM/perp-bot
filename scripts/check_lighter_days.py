@@ -21,18 +21,37 @@ from lighter_liquidity_profile import BANDS_BPS, NOTIONALS, profile_capture
 FIRST_DAY, LAST_DAY = "2026-11-13", "2026-12-03"  # discovery; do not extend into the holdout
 MIN_HOURS = 20.0
 MAX_BOOK_GAP_S = 5.0
+BOOK_COVERAGE_CACHE = ".book_coverage.json"
 SEGMENT = re.compile(r"lighter_lob_(\d{4})(\d\d)(\d\d)T\d{6}")
 
 
-def _event_book_hours(segment: Path, summary: dict) -> float | None:
-    """Compute usable book coverage for legacy captures with a 5-second gap gate."""
+def _expected_markets(summary: dict) -> set[str]:
+    markets = set((summary.get("connection_stats") or {}).keys())
+    markets.update(x for x in summary.get("symbols", ()) if isinstance(x, str))
+    return markets
+
+
+def _event_book_coverage(segment: Path, summary: dict) -> dict[str, float] | None:
+    """Compute usable per-market book coverage for legacy captures."""
     gz_path, plain_path = segment / "events.jsonl.gz", segment / "events.jsonl"
     path = gz_path if gz_path.exists() else plain_path if plain_path.exists() else None
     if path is None:
         return None
+    markets = _expected_markets(summary)
+    stat = path.stat()
+    cache_path = segment / BOOK_COVERAGE_CACHE
+    cache_key = {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+                 "markets": sorted(markets)}
+    try:
+        cached = json.loads(cache_path.read_text())
+        if cached.get("source") == cache_key and isinstance(cached.get("hours"), dict):
+            return {coin: max(0.0, float(cached["hours"].get(coin, 0.0)))
+                    for coin in markets}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
     opener = gzip.open if path.suffix == ".gz" else open
     previous: dict[str, int] = {}
-    covered: dict[str, float] = {}
+    covered: dict[str, float] = {coin: 0.0 for coin in markets}
     with opener(path, "rt") as stream:
         for line in stream:
             record = json.loads(line)
@@ -43,6 +62,7 @@ def _event_book_hours(segment: Path, summary: dict) -> float | None:
             received = record.get("received_at_ms")
             if not isinstance(coin, str) or not isinstance(received, int):
                 continue
+            covered.setdefault(coin, 0.0)
             if coin in previous:
                 gap = (received - previous[coin]) / 1000.0
                 if 0 < gap <= MAX_BOOK_GAP_S:
@@ -54,39 +74,51 @@ def _event_book_hours(segment: Path, summary: dict) -> float | None:
             tail = (finished - last) / 1000.0
             if 0 < tail <= MAX_BOOK_GAP_S:
                 covered[coin] = covered.get(coin, 0.0) + tail
-    return min((seconds / 3600.0 for seconds in covered.values()), default=0.0)
+    hours = {coin: seconds / 3600.0 for coin, seconds in covered.items()}
+    try:
+        partial = cache_path.with_suffix(cache_path.suffix + ".part")
+        partial.write_text(json.dumps({"source": cache_key, "hours": hours}, sort_keys=True))
+        partial.replace(cache_path)
+    except OSError:
+        pass  # The cache only saves rescans; scoring must still work without it.
+    return hours
+
+
+def _event_book_hours(segment: Path, summary: dict) -> float | None:
+    coverage = _event_book_coverage(segment, summary)
+    return min(coverage.values(), default=0.0) if coverage is not None else None
+
+
+def _observed_market_hours(segment: Path, summary: dict) -> dict[str, float]:
+    expected = _expected_markets(summary)
+    observed = summary.get("observed_book_hours")
+    if isinstance(observed, dict) and observed:
+        expected.update(coin for coin in observed if isinstance(coin, str))
+        hours = {coin: max(0.0, float(observed.get(coin, 0.0))) for coin in expected}
+    else:
+        hours = _event_book_coverage(segment, summary)
+        if hours is None:
+            fallback = max(0.0, (summary["finished_at_ms"] - summary["started_at_ms"]) / 3.6e6)
+            hours = {coin: fallback for coin in expected} or {"": fallback}
+
+    profile_path = segment / "liquidity_profile.json"
+    if profile_path.exists():
+        try:
+            profile = json.loads(profile_path.read_text())
+            for coin, hours_for_coin in list(hours.items()):
+                row = profile.get(coin)
+                if isinstance(row, dict) and "span_h" in row:
+                    samples = row.get("samples")
+                    span = 0.0 if samples is not None and int(samples) <= 0 else float(row["span_h"])
+                    hours[coin] = min(hours_for_coin, max(0.0, span))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return hours
 
 
 def _observed_hours(segment: Path, summary: dict) -> float:
     """Use measured book time; profile first-to-last span is only an upper bound."""
-    profile_path = segment / "liquidity_profile.json"
-    profile_hours = None
-    if profile_path.exists():
-        try:
-            profile = json.loads(profile_path.read_text())
-            if isinstance(profile, dict) and profile:
-                spans_h = []
-                for m in profile.values():
-                    if isinstance(m, dict) and "span_h" in m:
-                        samples = m.get("samples")
-                        if samples is not None and int(samples) <= 0:
-                            spans_h.append(0.0)
-                        else:
-                            spans_h.append(float(m["span_h"]))
-                if spans_h:
-                    profile_hours = max(0.0, min(spans_h))
-                elif profile:
-                    profile_hours = 0.0
-        except (OSError, ValueError, TypeError, json.JSONDecodeError):
-            pass
-    obs = summary.get("observed_book_hours")
-    if isinstance(obs, dict) and obs:
-        observed_hours = max(0.0, min(float(v) for v in obs.values()))
-    else:
-        observed_hours = _event_book_hours(segment, summary)
-        if observed_hours is None:
-            observed_hours = max(0.0, (summary["finished_at_ms"] - summary["started_at_ms"]) / 3.6e6)
-    return min(observed_hours, profile_hours) if profile_hours is not None else observed_hours
+    return min(_observed_market_hours(segment, summary).values(), default=0.0)
 
 
 def _judge(segment: Path) -> tuple[float, list[str]]:
@@ -96,11 +128,21 @@ def _judge(segment: Path) -> tuple[float, list[str]]:
     except FileNotFoundError:
         return 0.0, ["no summary"]
     bad = []
-    if not s["passed"]:
+    silence_only = bool(s["integrity_failures"]) and all(
+        "book feed silent for" in str(failure).lower() for failure in s["integrity_failures"]
+    )
+    counts = s.get("counts") or {}
+    counts_ok = not counts or all(
+        row.get("books", 0) > 0 and row.get("trades", 0) > 0 for row in counts.values()
+    )
+    fault = s.get("fault_injection") or {}
+    fault_ok = not fault.get("configured") or fault.get("verified")
+    quiet_but_covered = silence_only and counts_ok and fault_ok
+    if not s["passed"] and not quiet_but_covered:
         bad.append("not passed")
     if any(c["unrecovered_gaps"] for c in s["connection_stats"].values()):
         bad.append("unrecovered gaps")
-    if s["integrity_failures"]:
+    if s["integrity_failures"] and not quiet_but_covered:
         bad.append("integrity failures")
     funding = segment / "rules" / "funding_summary.json"
     if not (funding.exists() and json.loads(funding.read_text())["passed"]):

@@ -184,7 +184,7 @@ class OpmsClient:
                     "side": fill.get("side"),
                     "price": float(fill.get("price", 0.0)),
                     "size": float(fill.get("size", 0.0)),
-                    "fee": float(fill.get("fee", 0.0)),
+                    "fee": float(fill["fee"]) if fill.get("fee") is not None else None,
                     "fill_id": fill.get("fill_id") or fill.get("trade_id") or fill.get("id"),
                 })
 
