@@ -148,10 +148,10 @@ class TestReplayKnownEconomics:
             ])
         metrics = asyncio.run(_replay(books, trades, policy))
         assert metrics["n_fills"] == 4
-        # run() buffers the intent prices AFTER tick rounding: the resting
-        # prices are the buffered touch values themselves.
-        bid = 99.9 * (1 - 1e-4)
-        ask = 100.1 * (1 + 1e-4)
+        # run() buffers the intent prices and outward-rounds to price_tick (0.001):
+        # 99.9 * (1 - 1e-4) = 99.89001 -> 99.890; 100.1 * (1 + 1e-4) = 100.11001 -> 100.111.
+        bid = 99.890
+        ask = 100.111
         net_per_pair = (ask - bid) - (bid + ask) * 1.5e-4
         assert metrics["net_pnl"] == pytest.approx(2 * net_per_pair, rel=1e-6)
         assert metrics["fee_pnl"] == pytest.approx(-2 * (bid + ask) * 1.5e-4, rel=1e-6)
