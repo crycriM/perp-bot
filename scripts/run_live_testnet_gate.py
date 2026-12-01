@@ -199,11 +199,28 @@ def spawn_server() -> subprocess.Popen:
     )
 
 
+async def stop_keeper(keeper, task) -> None:
+    """Stop intent production and await its task before strategy cleanup."""
+    try:
+        if keeper is not None:
+            await keeper.stop()
+    finally:
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
 async def main():
     duration = float(sys.argv[1]) if len(sys.argv) > 1 else 60.0
     created_ids: list[str] = []
 
     server_proc = {"proc": spawn_server()}
+    keeper = None
+    keeper_task = None
     try:
         async with aiohttp.ClientSession() as http:
             await wait_for_health(http)
@@ -239,12 +256,9 @@ async def main():
         await asyncio.sleep(5.0)  # let a couple more ticks run post-reconnect
 
         print("stopping keeper...")
-        await keeper.stop()
-        keeper_task.cancel()
-        try:
-            await keeper_task
-        except asyncio.CancelledError:
-            pass
+        await stop_keeper(keeper, keeper_task)
+        keeper = None
+        keeper_task = None
 
         print("--- final position check ---")
         async with aiohttp.ClientSession() as http:
@@ -254,6 +268,10 @@ async def main():
 
         print("GATE COMPLETE")
     finally:
+        try:
+            await stop_keeper(keeper, keeper_task)
+        except Exception as e:
+            print(f"keeper shutdown error: {e}")
         try:
             async with aiohttp.ClientSession() as http:
                 await cleanup_own_strategies(http, created_ids, account_id=ACCOUNT_ID)
