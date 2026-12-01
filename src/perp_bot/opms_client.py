@@ -176,7 +176,8 @@ class OpmsClient:
             if fill.get("account_id") is None:
                 logger.warning("Ignoring fill without account_id on fills WS")
                 return
-            if (fill.get("coin") == self.symbol and fill.get("account_id") == self.account_id
+            if (fill.get("coin") in {self.coin, self.symbol}
+                    and fill.get("account_id") == self.account_id
                     and self._on_fill_cb):
                 await self._on_fill_cb({
                     "ts": float(fill.get("ts", 0.0)),
@@ -184,6 +185,7 @@ class OpmsClient:
                     "price": float(fill.get("price", 0.0)),
                     "size": float(fill.get("size", 0.0)),
                     "fee": float(fill.get("fee", 0.0)),
+                    "fill_id": fill.get("fill_id") or fill.get("trade_id") or fill.get("id"),
                 })
 
         await self._ws_loop("fills", url, handle)
