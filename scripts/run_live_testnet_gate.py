@@ -33,8 +33,14 @@ from perp_bot.config import PerpPairConfig
 from perp_bot.keeper import Keeper
 from perp_bot.opms_client import OpmsClient
 
-DEX_EXECUTOR_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "dex_executor")
-VENV_PYTHON = os.path.join(os.path.dirname(__file__), "..", "..", ".venv-legacy", "bin", "python3")
+DEX_EXECUTOR_DIR = os.environ.get(
+    "DEX_EXECUTOR_DIR",
+    os.path.join(os.path.dirname(__file__), "..", "..", "dex_executor"),
+)
+VENV_PYTHON = os.environ.get(
+    "DEX_EXECUTOR_PYTHON",
+    os.path.join(DEX_EXECUTOR_DIR, ".venv", "bin", "python"),
+)
 BASE = "http://localhost:8000"
 WS_BASE = "ws://localhost:8000"
 EXCHANGE = "hyperliquid"
@@ -79,13 +85,42 @@ async def check_account(http: aiohttp.ClientSession) -> None:
         accounts = await r.json()
         print("accounts:", accounts)
         acct = next((a for a in accounts["accounts"] if a["account_id"] == ACCOUNT_ID), None)
-        assert acct is not None, f"{ACCOUNT_ID} account not configured"
-        assert acct["is_testnet"], "account is not flagged testnet — refusing to run"
+        if acct is None:
+            raise RuntimeError(f"{ACCOUNT_ID} account not configured")
+        if not acct.get("is_testnet"):
+            raise RuntimeError("account is not flagged testnet — refusing to run")
 
 
 async def stop_strategy(http: aiohttp.ClientSession, strategy_id: str) -> None:
     async with http.post(f"{BASE}/api/v1/strategies/{strategy_id}/stop") as r:
         print(f"cleanup stop {strategy_id}:", r.status, await r.json())
+
+
+async def cleanup_own_strategies(
+    http: aiohttp.ClientSession,
+    created_ids: list[str],
+    account_id: str = ACCOUNT_ID,
+) -> None:
+    """Stop every strategy created by this run or running under this gate's account_id."""
+    to_stop = set(created_ids)
+    try:
+        async with http.get(f"{BASE}/api/v1/strategies") as r:
+            strategies = await r.json()
+            running = [
+                s for s in strategies.get("strategies", [])
+                if s.get("status") == "running" and s.get("account_id") == account_id
+            ]
+            print(f"{len(running)} strategies still running for account={account_id} — stopping")
+            for s in running:
+                to_stop.add(s["strategy_id"])
+    except Exception as e:
+        print(f"cleanup list strategies error: {e}")
+
+    for sid in sorted(to_stop):
+        try:
+            await stop_strategy(http, sid)
+        except Exception as e:
+            print(f"cleanup error for {sid}: {e}")
 
 
 async def test_dedupe(http: aiohttp.ClientSession, client, created_ids: list[str]) -> None:
@@ -100,14 +135,19 @@ async def test_dedupe(http: aiohttp.ClientSession, client, created_ids: list[str
         urgency="passive", client_id=client_id,
     )
     first = await client.send_intent(intent)
-    second = await client.send_intent(intent)
     print("dedupe first:", first)
+    first_id = first.get("strategy_id")
+    if first_id:
+        created_ids.append(first_id)
+    second = await client.send_intent(intent)
     print("dedupe second:", second)
-    assert first.get("strategy_id"), f"first send_intent produced no strategy_id: {first}"
-    assert first["strategy_id"] == second["strategy_id"], (
-        f"dedupe FAILED: {first['strategy_id']} != {second['strategy_id']}"
-    )
-    created_ids.append(first["strategy_id"])
+    second_id = second.get("strategy_id")
+    if second_id and second_id != first_id:
+        created_ids.append(second_id)
+    if not first_id:
+        raise RuntimeError(f"first send_intent produced no strategy_id: {first}")
+    if first_id != second_id:
+        raise RuntimeError(f"dedupe FAILED: {first_id} != {second_id}")
     print("PASS: dedupe on client_id")
 
 
@@ -140,7 +180,8 @@ async def test_reconnect_resnapshot(client: OpmsClient, server_proc: dict) -> No
     reconnected = "market-data WS connected" in captured or "fills WS connected" in captured
     resnapshotted = "Resnapshotting positions after reconnect" in captured
     print(f"reconnect observed: {reconnected}, resnapshot observed: {resnapshotted}")
-    assert reconnected, "client did not reconnect after server restart"
+    if not reconnected:
+        raise RuntimeError("client did not reconnect after server restart")
     if resnapshotted:
         print("PASS: reconnect-resnapshot")
     else:
@@ -153,9 +194,8 @@ def spawn_server() -> subprocess.Popen:
     return subprocess.Popen(
         [VENV_PYTHON, "-m", "uvicorn", "opms.service.app:app", "--host", "localhost", "--port", "8000"],
         cwd=DEX_EXECUTOR_DIR,
-        stdout=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
         stderr=subprocess.STDOUT,
-        text=True,
     )
 
 
@@ -212,30 +252,19 @@ async def main():
             async with http.get(url) as r:
                 print("final position:", r.status, await r.text())
 
-            async with http.get(f"{BASE}/api/v1/strategies") as r:
-                strategies = await r.json()
-                running = [s for s in strategies.get("strategies", []) if s.get("status") == "running"]
-                print(f"{len(running)} strategies still running — stopping all")
-                for s in running:
-                    created_ids.append(s["strategy_id"])
-
-            for sid in set(created_ids):
-                try:
-                    await stop_strategy(http, sid)
-                except Exception as e:
-                    print(f"cleanup error for {sid}: {e}")
-
         print("GATE COMPLETE")
     finally:
+        try:
+            async with aiohttp.ClientSession() as http:
+                await cleanup_own_strategies(http, created_ids, account_id=ACCOUNT_ID)
+        except Exception as e:
+            print(f"final cleanup error: {e}")
         server_proc["proc"].terminate()
         try:
             server_proc["proc"].wait(timeout=5)
         except subprocess.TimeoutExpired:
             server_proc["proc"].kill()
-        out, _ = server_proc["proc"].communicate()
-        if out:
-            print("--- dex_executor server output (tail) ---")
-            print("\n".join(out.splitlines()[-60:]))
+            server_proc["proc"].wait()
 
 
 if __name__ == "__main__":
