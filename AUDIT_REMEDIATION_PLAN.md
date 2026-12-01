@@ -40,3 +40,23 @@ The follow-up review's N1–N5 cases are covered in isolated companion branches.
 - **dex_executor:** `/home/christian/orca/workspaces/dex-executor-audit-remediation-luna-followup`, `luna/audit-remediation-followup-2026-12-01`, based on recovered `511aad0`, tests `acb66f3` and `37934cf`, implementation `6b76cc3`.
 - **hb-enhanced-opms:** `/home/christian/orca/workspaces/hb-enhanced-opms/hb-audit-remediation-luna-followup`, `crycriM/hb-audit-remediation-followup`, based on `b278280`, tests `c327207`, `46348a9`, and `cfd6106`, implementation `cbf74e8`.
 - All three companion branches are clean after commits. `mm-core` remained read-only at `a0b00a7`. Live venue/testnet calls, archive data validation, and deployment remain out of scope.
+
+## Re-review findings remediation (F1, F2, F3, F4, F6) (2026-12-01)
+
+Addressed the follow-up re-review findings F1, F2, F3, F4, and F6 under TDD (red test commit -> green implementation commit) in the isolated worktrees. Day-validity rules (F5) and protocol/pre-existing limits (F7, F8) were intentionally left untouched.
+
+- **F1 (dex `src/opms/algorithms/twap.py`):** `TWAPAlgorithm` now computes each child's target from the adapter-rounded `order.quantity` after `submit_order`, preserves terminal statuses set during `submit_order`, sizes the final child from `total_quantity - cumulative_filled`, finishes children on terminal venue states (`filled`/`cancelled`/`canceled`/`rejected`/`failed`) under a bounded child wait (`child_fill_timeout`), and raises when an unflattened remainder exceeds one size step so `StrategyManager` ends the strategy in terminal `FAILED` (allowing `keeper.py` to rotate `client_id`) rather than hanging `RUNNING` or reporting `COMPLETED`.
+- **F2 (dex `src/opms/algorithms/avellaneda_stoikov_mm.py`):** moved `@register_algorithm("avellaneda_stoikov_mm")` from `_fill_increment` onto `AvellanedaStoikovMMAlgorithm`.
+- **F3 (HB `src/opms/analytics/fill_observer.py`):** expired runtime reconcile watermarks after `RECONCILE_WATERMARK_TTL_S = 45.0` (venue poll interval + fill-lag bound) by receipt age, and kept `FillObserver` provisional (`_provisional_after_absorb`) after any absorption so `position_for_decision` returns `venue_position` until a venue read reconciles ledger position equal to venue position.
+- **F4 (perp `src/perp_bot/keeper.py`):** expired non-baseline runtime reconcile watermarks after `RECONCILE_WATERMARK_TTL_S = 45.0` by receipt age while retaining expired reconciles in `_reconcile_offsets` so `_rebuild_pnl_ledger` preserves full attribution history.
+- **F6 (perp `scripts/check_lighter_days.py`):** removed `.book_coverage.json` cache reads and writes from `_event_book_coverage` so scoring never writes into archive segment directories.
+- **Full suites (isolated overlays):**
+  - `perp-bot`: **254 passed, 1 skipped**
+  - `dex_executor`: **288 passed, 8 skipped**
+  - `hb-enhanced-opms`: **239 passed**
+  - `mm-core` (read-only `a0b00a7`): **272 passed**
+- **Refs:**
+  - `perp-bot` (`crycriM/audit-remediation-luna`): F4 tests `823ce0d`, F4 fix `d6baea4`; F6 test `f7947ee`, F6 fix `47a46c4` (plus this plan update)
+  - `dex_executor` (`luna/audit-remediation-followup-2026-12-01`): F2 test `66ac900`, F2 fix `6ae68c1`; F1 tests `ec678e0`, F1 fix `40ee3ce`
+  - `hb-enhanced-opms` (`crycriM/hb-audit-remediation-followup`): F3 tests `a7a4783`, F3 fix `cc85866`
+  - `mm-core`: `a0b00a7` (read-only)
