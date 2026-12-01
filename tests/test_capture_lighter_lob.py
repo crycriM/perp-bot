@@ -13,6 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from capture_lighter_lob import (
     MarketMux,
     _backfill_covers_gap,
+    _book_silence_failure,
+    _capture_duration,
     _fetch_gap_trades,
     _fault_verified,
     _ping_kind,
@@ -67,6 +69,18 @@ def test_resolve_markets_covers_the_2026_11_12_research_universe():
         "NEAR": 10, "AAVE": 27, "ENA": 29, "AVAX": 9, "VVV": 69,
         "HYPE": 24, "COIN": 109, "XAU": 92, "QQQ": 129,
     }
+
+
+def test_planned_capture_end_caps_runtime_duration():
+    now = 1000.0
+    assert _capture_duration(86400.0, planned_end_ts=now + 5.0, now_ts=now) == 5.0
+    with pytest.raises(ValueError, match="planned_end_ts"):
+        _capture_duration(60.0, planned_end_ts=now - 1.0, now_ts=now)
+
+
+def test_connected_book_silence_fails_after_calibration_gap_limit():
+    assert _book_silence_failure("ETH", 1_000, 6_001) is not None
+    assert _book_silence_failure("ETH", 1_000, 6_000) is None
 
 
 def test_resolve_markets_covers_the_mid_band_extension():
