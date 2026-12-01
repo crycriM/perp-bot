@@ -132,3 +132,29 @@ def test_legacy_coverage_counts_expected_market_with_no_book_events(tmp_path):
 
     assert cld._event_book_hours(segment, summary) == 0.0
     assert cld._observed_hours(segment, summary) == 0.0
+
+
+def test_legacy_coverage_cache_is_reused_only_for_unchanged_tape(tmp_path, monkeypatch):
+    import gzip
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261129T000001", hours=1.0)
+    summary = json.loads((segment / "summary.json").read_text())
+    (segment / "events.jsonl.gz").write_bytes(b"")
+    summary["finished_at_ms"] = 4000
+    with gzip.open(segment / "events.jsonl.gz", "wt") as stream:
+        for coin in ("ETH", "SOL"):
+            for second in (0, 1, 2):
+                stream.write(json.dumps({
+                    "received_at_ms": second * 1000, "channel": "l2Book",
+                    "data": {"coin": coin},
+                }) + "\n")
+    summary["connection_stats"]["SOL"] = {"unrecovered_gaps": 0}
+
+    first = cld._event_book_hours(segment, summary)
+    monkeypatch.setattr(cld.gzip, "open", lambda *_a, **_kw: (_ for _ in ()).throw(
+        AssertionError("unchanged event tape should use cached coverage")))
+    second = cld._event_book_hours(segment, summary)
+
+    assert first == pytest.approx(2.0 / 3600.0)
+    assert second == first
