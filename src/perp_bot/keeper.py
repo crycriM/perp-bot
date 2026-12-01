@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 
 MID_HISTORY_LEN = 200  # regime/vol window; the backtest slices to the same length
 MAX_TICK_ERRORS = 5  # consecutive failed ticks before resting quotes are pulled
+# Venue poll interval (~15 s) + fill-lag bound (30 s): reconciles older than this
+# cannot represent an in-flight fill still lagging behind a position snapshot.
+RECONCILE_WATERMARK_TTL_S = 45.0
 
 
 def _quote_price(
@@ -89,6 +92,7 @@ class Keeper:
         self._recorded_fills: list[Fill] = []
         self._reconcile_offset: float = 0.0
         self._reconcile_offsets: list[tuple[float, float, float, int, bool]] = []
+        self._reconcile_receipts: list[tuple[float, float, bool]] = []
         self._fill_sequence = 0
         self._position_snapshot_seen = False
         self._reconcile_observer = None
@@ -187,12 +191,26 @@ class Keeper:
         self._recorded_fills.append(fill_obj)
         delta = size if side == "buy" else -size
         # A reconciliation later than the fill timestamp can represent a snapshot
-        # that won the race. Older/equal startup adoption is not a pending fill.
+        # that won the race. Older/equal startup adoption or an expired reconcile
+        # watermark is not a pending fill.
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        latest_snap_ts = self._mid_history[-1][0] if self._mid_history else None
         remaining = delta
         absorbed = 0.0
         reconciles = []
-        for reconcile_ts, reconcile_mid, signed, reconcile_sequence, baseline in self._reconcile_offsets:
-            if (not baseline and reconcile_sequence < self._fill_sequence
+        receipts = []
+        for entry, receipt in zip(self._reconcile_offsets, self._reconcile_receipts):
+            reconcile_ts, reconcile_mid, signed, reconcile_sequence, baseline = entry
+            receipt_mono, receipt_wall, expired = receipt
+            is_expired = (
+                expired
+                or (now_mono - receipt_mono) > RECONCILE_WATERMARK_TTL_S
+                or (now_wall - receipt_wall) > RECONCILE_WATERMARK_TTL_S
+                or (latest_snap_ts is not None
+                    and (latest_snap_ts - reconcile_ts) > RECONCILE_WATERMARK_TTL_S)
+            )
+            if (not baseline and not is_expired and reconcile_sequence < self._fill_sequence
                     and (remaining * signed > 0) and abs(remaining) > 1e-12):
                 amount = min(abs(remaining), abs(signed))
                 applied = amount if signed > 0 else -amount
@@ -202,7 +220,9 @@ class Keeper:
             if abs(signed) >= 1e-12:
                 reconciles.append((reconcile_ts, reconcile_mid, signed,
                                    reconcile_sequence, baseline))
+                receipts.append((receipt_mono, receipt_wall, is_expired))
         self._reconcile_offsets = reconciles
+        self._reconcile_receipts = receipts
         self._reconcile_offset = sum(signed for _, _, signed, _, _ in reconciles)
         if abs(absorbed) >= 1e-12:
             self._inventory.position += (delta - absorbed)
@@ -262,6 +282,7 @@ class Keeper:
         side = "buy" if gap > 0 else "sell"
         self._reconcile_offset += gap
         self._reconcile_offsets.append((ts, mid, gap, self._fill_sequence, baseline))
+        self._reconcile_receipts.append((time.monotonic(), time.time(), False))
         reconcile_fill = Fill(
             ts=ts, side=side, price=mid, size=abs(gap), mid_at_fill=mid,
             label="adoption" if baseline else "reconcile",
