@@ -209,3 +209,74 @@ async def test_new_fill_after_ambiguous_adjustment_keeps_authoritative_venue_siz
     assert "confirmed-after-ambiguous-adjustment" in keeper._seen_fill_ids
     assert any(fill.size == pytest.approx(0.25) for fill in keeper._recorded_fills)
     assert keeper._inventory.position == pytest.approx(1.25)
+
+
+@pytest.mark.asyncio
+async def test_genuine_fill_long_after_untracked_reconcile_is_not_absorbed():
+    cfg = PerpPairConfig(coin="ETH", max_market_data_age_s=60.0)
+    keeper = Keeper(AsyncMock(), cfg, shadow_mode=True)
+    t0 = 1_796_000_000.0
+
+    await keeper._on_snapshot({"ts": t0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.0, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_snapshot({"ts": t0 + 60.0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.25, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_snapshot({"ts": t0 + 7200.0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.25, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_fill({
+        "ts": t0 + 7201.0, "side": "buy", "price": 101.0, "size": 0.25, "fee": 0.01, "fill_id": "g1",
+    })
+    assert keeper._inventory.position == pytest.approx(0.5)
+    assert keeper._pnl.position == pytest.approx(0.5)
+
+    await keeper._on_snapshot({"ts": t0 + 7205.0, "mid": 110.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.5, equity=1e4, margin_available=1e3)})
+    assert keeper._pnl.explain(include_events=False).total_pnl == pytest.approx(4.74)
+
+
+@pytest.mark.asyncio
+async def test_expired_reconcile_is_retained_when_later_reconcile_absorbs():
+    cfg = PerpPairConfig(coin="ETH", max_market_data_age_s=60.0)
+    keeper = Keeper(AsyncMock(), cfg, shadow_mode=True)
+    t0 = 1_796_000_000.0
+
+    await keeper._on_snapshot({"ts": t0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.0, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_snapshot({"ts": t0 + 60.0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.25, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_snapshot({"ts": t0 + 7200.0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=0.75, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_fill({
+        "ts": t0 + 7199.5, "side": "buy", "price": 100.0, "size": 0.5, "fee": 0.0, "fill_id": "delayed-2",
+    })
+    assert keeper._pnl.position == pytest.approx(0.75)
+    assert keeper._inventory.position == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_startup_race_non_baseline_offset_expires_after_ttl():
+    cfg = PerpPairConfig(coin="ETH", max_market_data_age_s=60.0)
+    keeper = Keeper(AsyncMock(), cfg, shadow_mode=True)
+    t0 = 1_796_000_000.0
+
+    await keeper._on_snapshot({"ts": t0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=1.0, equity=1e4, margin_available=1e3)})
+    await keeper._on_fill({
+        "ts": t0 + 0.5, "side": "buy", "price": 100.0, "size": 1.0, "fee": 0.0, "fill_id": "pre",
+    })
+    await keeper._on_snapshot({"ts": t0 + 5.0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=1.0, equity=1e4, margin_available=1e3)})
+
+    await keeper._on_snapshot({"ts": t0 + 7200.0, "mid": 100.0})
+    keeper._apply_positions({"ETH": Position(coin="ETH", position=1.0, equity=1e4, margin_available=1e3)})
+    await keeper._on_fill({
+        "ts": t0 + 7201.0, "side": "sell", "price": 100.0, "size": 0.5, "fee": 0.0, "fill_id": "genuine-sell",
+    })
+    assert keeper._inventory.position == pytest.approx(0.5)
+    assert keeper._pnl.position == pytest.approx(0.5)
