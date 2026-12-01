@@ -14,7 +14,7 @@ from mm_core.regime import evaluate_regime
 from mm_core.risk_policy import Decision, RiskPolicy
 from mm_core.quote_refresh import quote_refresh_reason
 
-from perp_bot.keeper import MID_HISTORY_LEN, build_intent
+from perp_bot.keeper import MID_HISTORY_LEN, _quote_price, build_intent
 from perp_bot.margin_health import initial_margin_available
 
 logger = logging.getLogger(__name__)
@@ -246,37 +246,65 @@ class Backtest:
         t_end = t0 + duration_s
         if tick_s <= 0:
             raise ValueError("tick_s must be > 0")
+        self._peak_equity = -float("inf")
+        self._max_drawdown = 0.0
+        self._peak_margin_fraction = 0.0
         decision_interval_s = self._decision_interval_s or tick_s
         quote_refresh_s = self._quote_refresh_s or decision_interval_s
         last_decision_ts = t0 - decision_interval_s
         last_quote_ts = -float("inf")
 
-        t = t0
-        while t < t_end:
-            # Process snapshots up to t
+        def _sample_risk(sample_ts: float, sample_mid: float) -> None:
+            if sample_mid <= 0:
+                return
+            self._pnl.mark(sample_ts, sample_mid)
+            eq = self.start_equity + self._pnl.explain(sample_ts, sample_mid, include_events=False).total_pnl
+            self._peak_equity = max(self._peak_equity, eq)
+            if self._peak_equity > 0:
+                self._max_drawdown = max(self._max_drawdown, (self._peak_equity - eq) / self._peak_equity)
+            mf = (
+                abs(self._pnl.position) * sample_mid / (self.config.leverage * eq)
+                if eq > 0 else float("inf")
+            )
+            self._peak_margin_fraction = max(self._peak_margin_fraction, mf)
+
+        def _drain_events_until(cutoff: float, current_mid: float) -> tuple[float, bool]:
+            nonlocal event_index
             markout = getattr(self._strategy, "markout", None)
-            mid = self._mid_history[-1][1] if self._mid_history else 0.0
-            while event_index < len(events) and events[event_index][0] <= t:
+            drained = False
+            while event_index < len(events) and events[event_index][0] <= cutoff:
                 event_ts, kind, event = events[event_index]
                 event_index += 1
+                drained = True
                 if kind == 0:
                     self._current_book = event
                 elif kind == 1:
-                    mid = event.mid
-                    self._mid_history.append((event.ts, mid))
+                    current_mid = event.mid
+                    self._mid_history.append((event.ts, current_mid))
                     if markout is not None:
-                        markout.on_mid(event.ts, mid)
+                        markout.on_mid(event.ts, current_mid)
+                    _sample_risk(event.ts, current_mid)
                 elif kind == 2:
                     for fill in self._fill_rule(event_ts, event):
                         self._fills.append(fill)
                         side = "sell" if fill.side == "ask" else "buy"
                         fee = fill.price * fill.size * self.config.maker_fee_bps / 1e4
                         self._pnl.on_fill(Fill(ts=event_ts, side=side, price=fill.price,
-                                              size=fill.size, fee=fee, mid_at_fill=mid, label="maker"))
+                                              size=fill.size, fee=fee, mid_at_fill=current_mid, label="maker"))
                         if markout is not None:
                             markout.on_fill(event_ts, side, fill.price, fill.size)
+                        _sample_risk(event_ts, current_mid)
                 else:
-                    self._pnl.on_funding(event_ts, event.get("rate", 0.0), mid)
+                    self._pnl.on_funding(event_ts, event.get("rate", 0.0), current_mid)
+                    _sample_risk(event_ts, current_mid)
+            return current_mid, drained
+
+        t = t0
+        mid = self._mid_history[-1][1] if self._mid_history else 0.0
+        while t < t_end:
+            # Process snapshots up to t
+            mid = self._mid_history[-1][1] if self._mid_history else mid
+            mid, _ = _drain_events_until(t, mid)
             self._inventory.position = self._pnl.position
             self._resting_orders = [o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))]
 
@@ -329,6 +357,13 @@ class Backtest:
                             desired = [(side, min(price, self._current_book.bids[0][0] * (1 - buffer))
                                         if side == "bid" else max(price, self._current_book.asks[0][0] * (1 + buffer)), size)
                                        for side, price, size in desired]
+                        if self.config.price_tick is not None:
+                            rounded = []
+                            for side, price, size in desired:
+                                snapped = _quote_price(price, size, self.config.price_tick, round_up=(side == "ask"))
+                                if snapped is not None:
+                                    rounded.append((side, snapped, size))
+                            desired = rounded
                         desired = [(side, price, size) for side, price, size in desired
                                    if price * size >= self.config.min_quote_notional]
                         if (self.config.max_market_data_age_s is not None
@@ -377,6 +412,19 @@ class Backtest:
                 "position": self._inventory.position,
             })
             t += tick_s
+
+        # Drain any remaining events in the final partial tick through t_end (inclusive)
+        # without making another quoting decision.
+        mid, drained_tail = _drain_events_until(t_end, mid)
+        if drained_tail:
+            self._inventory.position = self._pnl.position
+            self._resting_orders = [o for o in self._resting_orders if t_end < o.get("cancel_at", float("inf"))]
+            self._pnl.mark(t_end, mid)
+            self._equity = self.start_equity + self._pnl.explain(t_end, mid, include_events=False).total_pnl
+            self._history.append({
+                "ts": t_end, "mid": mid, "equity": self._equity,
+                "position": self._inventory.position,
+            })
 
         if self._flatten_at_end and self._history:
             # Terminal liquidation cost, not an extra simulated trading period.
@@ -438,6 +486,7 @@ class Backtest:
             peak = max(peak, h["equity"])
             if peak > 0:
                 max_dd = max(max_dd, (peak - h["equity"]) / peak)
+        max_dd = max(max_dd, getattr(self, "_max_drawdown", 0.0))
 
         adverse_markout = max(-breakdown.markout_pnl, 0.0)
         captured_spread = max(breakdown.spread_capture, 0.0)
@@ -458,9 +507,12 @@ class Backtest:
             "funding_pnl": breakdown.funding_pnl,
             "fee_pnl": breakdown.fee_pnl,
             "liquidations": None,  # not modelled; never claim zero observed liquidations
-            "max_initial_margin_fraction": max((abs(h["position"]) * h["mid"] /
-                (self.config.leverage * h["equity"]) if h["equity"] > 0 else float("inf")
-                for h in self._history), default=0.0),
+            "max_initial_margin_fraction": max(
+                max((abs(h["position"]) * h["mid"] /
+                    (self.config.leverage * h["equity"]) if h["equity"] > 0 else float("inf")
+                    for h in self._history), default=0.0),
+                getattr(self, "_peak_margin_fraction", 0.0),
+            ),
         }
 
     def gate_report(self) -> dict:

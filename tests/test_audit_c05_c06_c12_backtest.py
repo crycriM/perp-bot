@@ -38,7 +38,7 @@ async def test_audit_c05_post_only_buffer_is_outward_rounded_to_tick():
         ))
     # Sell print at 99.890 (off-grid 99.89001 would treat this as through-print and fill 1.0!)
     # Outward-rounded bid is 99.8 (floor of 99.89001 to 0.1 tick), so 99.890 must NOT fill.
-    bt.add_trades([Backtrade(ts=3.5, side="sell", price=99.89, size=0.1)])
+    bt._trades.append(Backtrade(ts=3.5, side="sell", price=99.89, size=0.1))
 
     await bt.run(duration_s=4.0, tick_s=1.0)
     assert len(bt._fills) == 0
@@ -84,7 +84,7 @@ async def test_audit_c12_final_partial_tick_drains_events_through_cutoff():
     for i in range(4):
         bt.add_snapshot(MarketSnapshot(venue="hyperliquid", coin="BTC", ts=float(i), mid=100.0))
     # Trade at 3.5 inside final partial tick (last tick is 3.0, cutoff is 3.75)
-    bt.add_trades([Backtrade(ts=3.5, side="sell", price=99.0, size=1.0)])
+    bt._trades.append(Backtrade(ts=3.5, side="sell", price=99.0, size=1.0))
 
     await bt.run(duration_s=3.75, tick_s=1.0)
     assert len(bt._fills) == 1
