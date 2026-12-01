@@ -322,6 +322,8 @@ class TestCalibrateHoldoutIsolation:
         async def inf_replay(slice_, *, gamma, kappa, policy, **common):
             return _metrics(float("inf"), ratio=float("inf"))
         monkeypatch.setattr(calibrate_hl_lob, "replay_candidate", inf_replay)
+        # This serialization test does not depend on sibling multirepo checkouts.
+        monkeypatch.setattr(calibrate_hl_lob, "source_fingerprint", lambda: {})
         monkeypatch.setattr(sys, "argv", [
             "calibrate_hl_lob.py", str(env["tmp"]), "SOL",
             "--rules-dir", str(env["rules"]), "--maker-fee-bps", "1.5",
