@@ -1,5 +1,6 @@
 """Regression tests for Audit #4: hardened live testnet gate (mocks only)."""
 
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -76,3 +77,25 @@ async def test_cleanup_only_stops_own_account_and_tracked_ids():
 def test_venv_python_points_to_dex_executor_venv():
     assert ".venv-legacy" not in gate.VENV_PYTHON
     assert "dex_executor" in gate.VENV_PYTHON
+
+
+@pytest.mark.asyncio
+async def test_keeper_stops_before_gate_cleanup_can_run():
+    events = []
+
+    class KeeperStub:
+        async def stop(self):
+            events.append("keeper_stopped")
+
+    async def keep_running():
+        try:
+            await asyncio.Future()
+        finally:
+            events.append("keeper_task_ended")
+
+    task = asyncio.create_task(keep_running())
+    await gate.stop_keeper(KeeperStub(), task)
+    events.append("cleanup")
+
+    assert events.index("keeper_stopped") < events.index("keeper_task_ended")
+    assert events.index("keeper_task_ended") < events.index("cleanup")
