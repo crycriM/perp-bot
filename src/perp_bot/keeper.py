@@ -87,6 +87,7 @@ class Keeper:
         self._pnl = PnLLedger(venue=config.exchange, symbol=config.coin)
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._equity = 0.0
+        self._seen_positive_equity = False
         self._margin_available: float | None = None
         self._mid_history: deque = deque(maxlen=MID_HISTORY_LEN)
         self._running = False
@@ -221,8 +222,6 @@ class Keeper:
             if not self._mid_history:
                 return
 
-            ts, mid = self._mid_history[-1]
-
             positions = await self.client.get_positions()
             self._apply_positions(positions)
             if not positions or positions.get(coin) is None:
@@ -230,29 +229,44 @@ class Keeper:
                     f"Missing authoritative OPMS position snapshot for {coin}"
                 )
 
+            # Read latest market snapshot and its receipt timestamp coherently
+            # *after* REST awaits so price and freshness provenance match.
+            ts, mid = self._mid_history[-1]
+            md_rx = self._last_md_rx
+
             prices = [p for _, p in self._mid_history]
             regime = evaluate_regime(list(self._mid_history))
 
             avg_markout = self._markout.avg_markout_bps(30.0)
-            decision, urgency = self._risk.evaluate(
-                ts=ts, mid=mid, equity=self._equity,
-                inventory=self._inventory, regime=regime,
-                avg_markout_bps=avg_markout,
-                target_inventory=self.config.target_inventory,
-                margin_available=self._margin_available,
-            )
-            gate = self._risk.last_regime_gate
-            reason = self._risk.last_reason
+            if math.isfinite(self._equity) and self._equity > 0:
+                self._seen_positive_equity = True
+            if (not math.isfinite(self._equity) or self._equity <= 0) and not self._seen_positive_equity:
+                decision = Decision.STOP_QUOTING
+                urgency = URGENCY[Decision.STOP_QUOTING]
+                gate = self._risk.last_regime_gate
+                reason = f"non-positive startup equity {self._equity}"
+            else:
+                decision, urgency = self._risk.evaluate(
+                    ts=ts, mid=mid, equity=self._equity,
+                    inventory=self._inventory, regime=regime,
+                    avg_markout_bps=avg_markout,
+                    target_inventory=self.config.target_inventory,
+                    margin_available=self._margin_available,
+                )
+                gate = self._risk.last_regime_gate
+                reason = self._risk.last_reason
 
             # Same gate as the backtest/HB controller: quotes priced off a stale mid are
             # free options for the market. Cancel-only (target = current, no flatten).
-            stale_s = time.monotonic() - self._last_md_rx
+            stale_s = time.monotonic() - md_rx
+            source_age_s = (time.time() - ts) if ts > 1_000_000_000 else 0.0
+            effective_age_s = max(stale_s, source_age_s)
             max_age = self.config.max_market_data_age_s
-            stale = (max_age is not None and stale_s > max_age
+            stale = (max_age is not None and effective_age_s > max_age
                      and decision in (Decision.QUOTE, Decision.WIDEN))
             if stale:
                 decision, urgency = Decision.STOP_QUOTING, URGENCY[Decision.STOP_QUOTING]
-                reason = f"stale market data {stale_s:.1f}s > {max_age}s"
+                reason = f"stale market data {effective_age_s:.1f}s > {max_age}s"
 
             intent = self._actuate(decision, urgency, ts, mid, regime)
             if stale and intent is not None:

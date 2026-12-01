@@ -35,7 +35,8 @@ async def test_keeper_uses_latest_mid_after_rest_await():
     assert client.send_intent.await_count == 1
     intent = client.send_intent.call_args[0][0]
     assert intent.quote is not None
-    assert (intent.quote.bid_price + intent.quote.ask_price) / 2 == pytest.approx(105.0, abs=0.5)
+    import math
+    assert math.sqrt(intent.quote.bid_price * intent.quote.ask_price) == pytest.approx(105.0, abs=0.5)
 
 
 @pytest.mark.asyncio
