@@ -20,12 +20,19 @@ async def test_snapshot_ahead_of_fill_does_not_inflate_turnover_pnl_or_inventory
     t0 = time.time()
     await keeper._on_snapshot({"ts": t0, "mid": 110.0})
 
-    # Snapshot arrives BEFORE the fill event
+    # First position snapshot establishes a true startup baseline.
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.0, equity=1000.0, margin_available=1000.0),
+    }
+    await keeper._tick()
+    assert keeper._inventory.position == pytest.approx(0.0)
+
+    # A later position snapshot includes a fill before its WS event arrives.
     client.get_positions.return_value = {
         "BTC": Position(coin="BTC", position=1.0, equity=1000.0, margin_available=1000.0),
     }
+    await keeper._on_snapshot({"ts": t0 + 1.0, "mid": 110.0})
     await keeper._tick()
-    assert keeper._inventory.position == pytest.approx(1.0)
 
     # Now the delayed fill arrives: buy 1.0 @ 100.0
     await keeper._on_fill({
@@ -101,6 +108,7 @@ async def test_snapshot_ahead_fill_does_not_replay_funding_while_absorbing():
     keeper._pnl.cash_flows = NoFundingRescan(keeper._pnl.cash_flows)
 
     await keeper._on_snapshot({"ts": 2001.0, "mid": 100.0})
+    keeper._position_snapshot_seen = True  # model a runtime position snapshot
     keeper._reconcile_pnl_position(10.0)
     await keeper._on_fill({
         "ts": 1999.0, "side": "buy", "price": 100.0, "size": 10.0, "fee": 0.0,
@@ -171,3 +179,33 @@ async def test_absorbed_fill_fee_is_added_once_and_existing_fee_is_preserved():
     assert breakdown.position == pytest.approx(0.6)
     assert breakdown.fee_pnl == pytest.approx(-0.5)
     assert sum(fill.fee for fill in breakdown.fills) == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_new_fill_after_ambiguous_adjustment_keeps_authoritative_venue_sizing():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    client.send_intent = AsyncMock()
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    await keeper._on_snapshot({"ts": 4000.0, "mid": 100.0})
+
+    # A same-side external adjustment creates a reconcile offset whose exact
+    # relationship to the next fill cannot be established from the wire.
+    keeper._position_snapshot_seen = True
+    keeper._reconcile_pnl_position(1.0)
+    await keeper._on_snapshot({"ts": 4001.0, "mid": 101.0})
+    await keeper._on_fill({
+        "ts": 4001.0, "side": "buy", "price": 101.0, "size": 0.25,
+        "fee": None, "fill_id": "confirmed-after-ambiguous-adjustment",
+    })
+
+    # Until provenance can disambiguate the overlap, keep the confirmed event
+    # in the record and size risk from the authoritative venue position.
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=1.25, equity=1000.0, margin_available=1000.0),
+    }
+    await keeper._tick()
+
+    assert "confirmed-after-ambiguous-adjustment" in keeper._seen_fill_ids
+    assert any(fill.size == pytest.approx(0.25) for fill in keeper._recorded_fills)
+    assert keeper._inventory.position == pytest.approx(1.25)
