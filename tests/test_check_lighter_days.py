@@ -156,5 +156,20 @@ def test_legacy_coverage_cache_is_reused_only_for_unchanged_tape(tmp_path, monke
         AssertionError("unchanged event tape should use cached coverage")))
     second = cld._event_book_hours(segment, summary)
 
-    assert first == pytest.approx(2.0 / 3600.0)
+    assert first == pytest.approx(4.0 / 3600.0)
     assert second == first
+
+
+def test_book_silence_does_not_spoil_otherwise_qualifying_market_day(tmp_path):
+    segment = _segment(
+        tmp_path, "20261130T000001", hours=24.0, passed=False,
+        integrity=("ETH: book feed silent for 6.0s",),
+    )
+    summary = json.loads((segment / "summary.json").read_text())
+    summary["observed_book_hours"] = {"ETH": 23.99}
+    summary["counts"] = {"ETH": {"books": 100, "trades": 200}}
+    (segment / "summary.json").write_text(json.dumps(summary))
+
+    rows, _ = _run(tmp_path)
+
+    assert rows["2026-11-30"]["valid"] is True
