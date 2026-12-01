@@ -72,7 +72,10 @@ def fetch_capture_funding(capture_dir: Path,
     start_ts = summary["started_at_ms"] / 1000
     end_ts = summary["finished_at_ms"] / 1000
     planned_end_ts = summary.get("planned_end_ts")
-    if isinstance(planned_end_ts, (int, float)) and planned_end_ts > start_ts:
+    if planned_end_ts is not None:
+        if (not isinstance(planned_end_ts, (int, float))
+                or not math.isfinite(planned_end_ts) or planned_end_ts <= start_ts):
+            raise ValueError("planned_end_ts must be finite and after started_at_ms")
         end_ts = min(end_ts, float(planned_end_ts))
     duration_s = summary.get("duration_s")
     if isinstance(duration_s, (int, float)) and duration_s > 0:
