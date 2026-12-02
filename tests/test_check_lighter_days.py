@@ -21,6 +21,7 @@ def _segment(root, name, hours=24.0, passed=True, unrecovered=0, integrity=(), f
         (seg / "summary.json").write_text(json.dumps({
             "passed": passed, "started_at_ms": 0, "finished_at_ms": int(hours * 3.6e6),
             "duration_s": 86400, "integrity_failures": list(integrity),
+            "observed_book_hours": {"ETH": hours},
             "connection_stats": {"ETH": {"unrecovered_gaps": unrecovered}}}))
     if funding is not None:
         (seg / "rules" / "funding_summary.json").write_text(json.dumps({"passed": funding}))
@@ -108,6 +109,7 @@ def test_old_segment_recomputes_book_coverage_from_events(tmp_path):
                   "data": {"coin": "ETH"}}
         stream.write(json.dumps(record) + "\n")
     summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("observed_book_hours")
     (segment / "liquidity_profile.json").write_text(json.dumps({
         "ETH": {"span_h": 23.5, "samples": 100},
     }))
@@ -121,6 +123,7 @@ def test_legacy_coverage_counts_expected_market_with_no_book_events(tmp_path):
 
     segment = _segment(tmp_path, "20261128T000001", hours=24.0)
     summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("observed_book_hours")
     summary["connection_stats"]["SOL"] = {"unrecovered_gaps": 0}
     summary["finished_at_ms"] = 24 * 3600 * 1000
     (segment / "summary.json").write_text(json.dumps(summary))
@@ -139,6 +142,7 @@ def test_legacy_coverage_includes_summary_symbol_missing_from_connection_stats(t
 
     segment = _segment(tmp_path, "20261128T120001", hours=1.0)
     summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("observed_book_hours")
     summary["symbols"] = ["ETH", "SOL"]
     summary["finished_at_ms"] = 3600 * 1000
     (segment / "summary.json").write_text(json.dumps(summary))
@@ -157,6 +161,7 @@ def test_legacy_coverage_does_not_write_into_archive_segment(tmp_path):
 
     segment = _segment(tmp_path, "20261129T000001", hours=1.0)
     summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("observed_book_hours")
     summary["finished_at_ms"] = 4000
     summary["connection_stats"]["SOL"] = {"unrecovered_gaps": 0}
     (segment / "summary.json").write_text(json.dumps(summary))
@@ -173,7 +178,7 @@ def test_legacy_coverage_does_not_write_into_archive_segment(tmp_path):
     hours = cld._event_book_hours(segment, summary)
     cld.build_ledger(tmp_path, profiler=lambda _seg: None)
 
-    assert hours == pytest.approx(4.0 / 3600.0)
+    assert hours == pytest.approx(2.0 / 3600.0)
     assert not (segment / ".book_coverage.json").exists()
     assert sorted(p.name for p in segment.iterdir()) == before_seg
     assert sorted(p.name for p in tmp_path.iterdir()) == before_root

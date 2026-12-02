@@ -20,6 +20,7 @@ def _segment(archive, day, name, *, hours, passed=True, profile=None):
         "started_at_ms": start_ms,
         "finished_at_ms": start_ms + int(hours * 3_600_000),
         "integrity_failures": 0,
+        "observed_book_hours": {"market": hours},
         "connection_stats": {"market": {"unrecovered_gaps": 0}},
     }
     (segment / "summary.json").write_text(json.dumps(summary))

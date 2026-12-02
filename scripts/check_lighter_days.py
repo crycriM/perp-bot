@@ -3,7 +3,8 @@
 
 Rewrites ``<archive>/daily_ledger.tsv`` (one line per UTC day) and prints the lines that changed.
 A day is valid when every segment of it has a passing ``summary.json`` with 0 unrecovered gaps and
-0 integrity failures and passing funding, and observed book time sums to >= 20 h. Days outside the
+0 integrity failures and passing funding, and every expected market has >= 20 h of observed books.
+Days outside the
 discovery window are never opened: the 12-04..12-10 holdout stays sealed.
 Run from cron: ``flock -n <lock> nice -n 19 .venv/bin/python scripts/check_lighter_days.py``.
 """
@@ -53,15 +54,9 @@ def _event_book_coverage(segment: Path, summary: dict) -> dict[str, float] | Non
             covered.setdefault(coin, 0.0)
             if coin in previous:
                 gap = (received - previous[coin]) / 1000.0
-                if 0 < gap <= MAX_BOOK_GAP_S:
-                    covered[coin] = covered.get(coin, 0.0) + gap
+                if gap > 0:
+                    covered[coin] = covered.get(coin, 0.0) + min(gap, MAX_BOOK_GAP_S)
             previous[coin] = received
-    finished = summary.get("finished_at_ms")
-    if isinstance(finished, int):
-        for coin, last in previous.items():
-            tail = (finished - last) / 1000.0
-            if 0 < tail <= MAX_BOOK_GAP_S:
-                covered[coin] = covered.get(coin, 0.0) + tail
     return {coin: seconds / 3600.0 for coin, seconds in covered.items()}
 
 
@@ -73,14 +68,13 @@ def _event_book_hours(segment: Path, summary: dict) -> float | None:
 def _observed_market_hours(segment: Path, summary: dict) -> dict[str, float]:
     expected = _expected_markets(summary)
     observed = summary.get("observed_book_hours")
-    if isinstance(observed, dict) and observed:
+    if isinstance(observed, dict):
         expected.update(coin for coin in observed if isinstance(coin, str))
         hours = {coin: max(0.0, float(observed.get(coin, 0.0))) for coin in expected}
     else:
         hours = _event_book_coverage(segment, summary)
         if hours is None:
-            fallback = max(0.0, (summary["finished_at_ms"] - summary["started_at_ms"]) / 3.6e6)
-            hours = {coin: fallback for coin in expected} or {"": fallback}
+            hours = {coin: 0.0 for coin in expected}
 
     profile_path = segment / "liquidity_profile.json"
     if profile_path.exists():
@@ -102,19 +96,21 @@ def _observed_hours(segment: Path, summary: dict) -> float:
     return min(_observed_market_hours(segment, summary).values(), default=0.0)
 
 
-def _judge(segment: Path) -> tuple[float, list[str]]:
+def _judge(segment: Path) -> tuple[dict[str, float], list[str]]:
     """Observed hours and the reasons this segment spoils its day."""
     try:
         s = json.loads((segment / "summary.json").read_text())
     except FileNotFoundError:
-        return 0.0, ["no summary"]
+        return {}, ["no summary"]
     bad = []
     silence_only = bool(s["integrity_failures"]) and all(
         "book feed silent for" in str(failure).lower() for failure in s["integrity_failures"]
     )
     counts = s.get("counts") or {}
-    counts_ok = not counts or all(
-        row.get("books", 0) > 0 and row.get("trades", 0) > 0 for row in counts.values()
+    expected = _expected_markets(s)
+    counts_ok = not counts or bool(expected) and all(
+        coin in counts and counts[coin].get("books", 0) > 0 and counts[coin].get("trades", 0) > 0
+        for coin in expected
     )
     fault = s.get("fault_injection") or {}
     fault_ok = not fault.get("configured") or fault.get("verified")
@@ -128,7 +124,7 @@ def _judge(segment: Path) -> tuple[float, list[str]]:
     funding = segment / "rules" / "funding_summary.json"
     if not (funding.exists() and json.loads(funding.read_text())["passed"]):
         bad.append("funding")
-    return _observed_hours(segment, s), bad
+    return _observed_market_hours(segment, s), bad
 
 
 def _profile(segment: Path) -> None:
@@ -147,17 +143,20 @@ def build_ledger(archive: Path, profiler=_profile) -> list[dict]:
             days.setdefault(day, []).append(segment)
     rows = []
     for day, segments in sorted(days.items()):
-        total, reasons, unprofiled = 0.0, [], []
+        market_hours: dict[str, float] = {}
+        reasons, unprofiled = [], []
         for segment in segments:
-            hours, bad = _judge(segment)
-            if hours >= 1.0 and not (segment / "liquidity_profile.json").exists():
+            coverage, bad = _judge(segment)
+            if max(coverage.values(), default=0.0) >= 1.0 and not (segment / "liquidity_profile.json").exists():
                 try:
                     profiler(segment)
-                    hours, bad = _judge(segment)
+                    coverage, bad = _judge(segment)
                 except Exception as exc:  # one broken tape must not hide the other days
                     unprofiled.append(f"{segment.name[-6:]}: profile failed ({exc!r})")
-            total += hours
+            for coin, hours in coverage.items():
+                market_hours[coin] = market_hours.get(coin, 0.0) + hours
             reasons += [f"{segment.name[-6:]}: {r}" for r in bad]
+        total = min(market_hours.values(), default=0.0)
         if total < MIN_HOURS:
             reasons.append(f"book time {total:.1f} h < {MIN_HOURS:.0f} h")
         rows.append({"day": day, "valid": not reasons, "hours": round(total, 2),
