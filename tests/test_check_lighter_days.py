@@ -21,6 +21,7 @@ def _segment(root, name, hours=24.0, passed=True, unrecovered=0, integrity=(), f
         (seg / "summary.json").write_text(json.dumps({
             "passed": passed, "started_at_ms": 0, "finished_at_ms": int(hours * 3.6e6),
             "duration_s": 86400, "integrity_failures": list(integrity),
+            "book_coverage_schema": {"version": 1, "max_gap_s": 5.0},
             "observed_book_hours": {"ETH": hours},
             "connection_stats": {"ETH": {"unrecovered_gaps": unrecovered}}}))
     if funding is not None:
@@ -247,3 +248,20 @@ def test_normal_six_second_book_cadence_counts_capped_coverage(tmp_path):
 
     assert rows["2026-12-03"]["hours"] == 20.0
     assert rows["2026-12-03"]["valid"] is True
+
+
+def test_unversioned_summary_recomputes_five_second_coverage_from_sparse_tape(tmp_path):
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261203T120000", hours=23.99)
+    summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("book_coverage_schema")
+    (segment / "summary.json").write_text(json.dumps(summary))
+    with (segment / "events.jsonl").open("w") as stream:
+        for second in range(0, 24 * 3600 + 1, 30):
+            stream.write(json.dumps({
+                "received_at_ms": second * 1000, "channel": "l2Book",
+                "data": {"coin": "ETH"},
+            }) + "\n")
+
+    assert cld._observed_hours(segment, summary) == pytest.approx(4.0, abs=0.002)

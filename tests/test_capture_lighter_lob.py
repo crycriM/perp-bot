@@ -410,6 +410,7 @@ def test_sigterm_closes_the_segment_cleanly(tmp_path, monkeypatch):
         signal.signal(signal.SIGTERM, previous)
     assert time.monotonic() - started < 8
     assert summary["stopped_early"] is True
+    assert summary["book_coverage_schema"] == {"version": 1, "max_gap_s": 5.0}
     assert (out / "summary.json").exists()
     with gzip.open(out / "events.jsonl.gz", "rt") as stream:
         stream.read()  # raises EOFError if the gzip stream was not closed
