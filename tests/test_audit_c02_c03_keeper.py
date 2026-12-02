@@ -145,7 +145,12 @@ async def test_failed_emergency_retries_after_cooldown_and_recovers(monkeypatch)
     monkeypatch.setattr(keeper_module, "time", clock)
     cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
     client = AsyncMock()
-    client.send_intent = AsyncMock(side_effect=[{"status": "failed"}, {"status": "accepted"}])
+    # This is the StrategyResponse.error_message shape passed through OPMS
+    # /intents; notional depends on price and may become executable later.
+    client.send_intent = AsyncMock(side_effect=[
+        {"status": "failed", "error_message": "Order notional 8.91 below minimum 10"},
+        {"status": "accepted"},
+    ])
     client.get_positions.return_value = {
         "BTC": Position(coin="BTC", position=0.006, equity=1000.0, margin_available=1000.0),
     }
