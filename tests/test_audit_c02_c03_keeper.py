@@ -125,3 +125,40 @@ async def test_keeper_suppresses_identical_failed_emergency_for_unchanged_positi
     client.get_positions.return_value["BTC"].position = 0.007
     await keeper._tick()
     assert client.send_intent.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_emergency_retries_after_cooldown_and_recovers(monkeypatch):
+    import perp_bot.keeper as keeper_module
+
+    class Clock:
+        wall = time.time()
+        mono = time.monotonic()
+
+        def time(self):
+            return self.wall
+
+        def monotonic(self):
+            return self.mono
+
+    clock = Clock()
+    monkeypatch.setattr(keeper_module, "time", clock)
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    client.send_intent = AsyncMock(side_effect=[{"status": "failed"}, {"status": "accepted"}])
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.006, equity=1000.0, margin_available=1000.0),
+    }
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    keeper._risk.evaluate = lambda **_kwargs: (Decision.EMERGENCY_EXIT, "emergency")
+    await keeper._on_snapshot({"ts": clock.wall, "mid": 100.0})
+
+    await keeper._tick()
+    await keeper._tick()
+    assert client.send_intent.await_count == 1
+
+    clock.wall += 31.0
+    clock.mono += 31.0
+    await keeper._tick()
+
+    assert client.send_intent.await_count == 2
