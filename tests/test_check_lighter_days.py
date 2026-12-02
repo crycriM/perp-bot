@@ -192,3 +192,53 @@ def test_book_silence_does_not_spoil_otherwise_qualifying_market_day(tmp_path):
     rows, _ = _run(tmp_path)
 
     assert rows["2026-11-30"]["valid"] is True
+
+
+def test_split_segments_accumulate_coverage_per_market_before_day_minimum(tmp_path):
+    for name, coverage in (("20261201T000000", {"A": 12.0, "B": 8.0}),
+                           ("20261201T120000", {"A": 8.0, "B": 12.0})):
+        segment = _segment(tmp_path, name, hours=24.0)
+        summary = json.loads((segment / "summary.json").read_text())
+        summary["connection_stats"] = {coin: {"unrecovered_gaps": 0} for coin in coverage}
+        summary["observed_book_hours"] = coverage
+        summary["symbols"] = list(coverage)
+        (segment / "summary.json").write_text(json.dumps(summary))
+
+    rows, _ = _run(tmp_path)
+
+    assert rows["2026-12-01"]["hours"] == 20.0
+    assert rows["2026-12-01"]["valid"] is True
+
+
+def test_missing_book_evidence_does_not_fall_back_to_process_wall_time(tmp_path):
+    segment = _segment(tmp_path, "20261202T000000", hours=24.0)
+    summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("observed_book_hours", None)
+    (segment / "summary.json").write_text(json.dumps(summary))
+
+    rows, _ = _run(tmp_path)
+
+    assert rows["2026-12-02"]["hours"] == 0.0
+    assert rows["2026-12-02"]["valid"] is False
+
+
+def test_normal_six_second_book_cadence_counts_capped_coverage(tmp_path):
+    import check_lighter_days as cld
+
+    segment = _segment(tmp_path, "20261203T000000", hours=24.0)
+    summary = json.loads((segment / "summary.json").read_text())
+    summary.pop("observed_book_hours", None)
+    summary["symbols"] = ["ETH"]
+    summary["finished_at_ms"] = 24 * 3600 * 1000
+    (segment / "summary.json").write_text(json.dumps(summary))
+    with (segment / "events.jsonl").open("w") as stream:
+        for second in range(0, 24 * 3600 + 1, 6):
+            stream.write(json.dumps({
+                "received_at_ms": second * 1000, "channel": "l2Book",
+                "data": {"coin": "ETH"},
+            }) + "\n")
+
+    rows, _ = _run(tmp_path)
+
+    assert rows["2026-12-03"]["hours"] == 20.0
+    assert rows["2026-12-03"]["valid"] is True
