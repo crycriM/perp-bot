@@ -250,12 +250,16 @@ def test_normal_six_second_book_cadence_counts_capped_coverage(tmp_path):
     assert rows["2026-12-03"]["valid"] is True
 
 
-def test_unversioned_summary_recomputes_five_second_coverage_from_sparse_tape(tmp_path):
+@pytest.mark.parametrize("schema", [None, {"version": 1, "max_gap_s": 60.0}])
+def test_unversioned_or_incompatible_summary_recomputes_five_second_coverage_from_sparse_tape(tmp_path, schema):
     import check_lighter_days as cld
 
     segment = _segment(tmp_path, "20261203T120000", hours=23.99)
     summary = json.loads((segment / "summary.json").read_text())
-    summary.pop("book_coverage_schema")
+    if schema is None:
+        summary.pop("book_coverage_schema")
+    else:
+        summary["book_coverage_schema"] = schema
     (segment / "summary.json").write_text(json.dumps(summary))
     with (segment / "events.jsonl").open("w") as stream:
         for second in range(0, 24 * 3600 + 1, 30):
@@ -265,3 +269,21 @@ def test_unversioned_summary_recomputes_five_second_coverage_from_sparse_tape(tm
             }) + "\n")
 
     assert cld._observed_hours(segment, summary) == pytest.approx(4.0, abs=0.002)
+
+
+def test_missing_summary_still_derives_tape_coverage_but_keeps_segment_invalid(tmp_path):
+    import check_lighter_days as cld
+
+    segment = tmp_path / "lighter_lob_20261203T180000"
+    segment.mkdir()
+    with (segment / "events.jsonl").open("w") as stream:
+        for second in range(0, 24 * 3600 + 1, 30):
+            stream.write(json.dumps({
+                "received_at_ms": second * 1000, "channel": "l2Book",
+                "data": {"coin": "ETH"},
+            }) + "\n")
+
+    coverage, failures = cld._judge(segment)
+
+    assert coverage["ETH"] == pytest.approx(4.0, abs=0.002)
+    assert "no summary" in failures
