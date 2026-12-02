@@ -44,6 +44,7 @@ PING_INTERVAL_S = 30
 SOCKETS_PER_MARKET = 2
 PROCESSING_QUEUE_SIZE = 10_000
 MAX_BOOK_GAP_S = 5.0
+BOOK_COVERAGE_SCHEMA = {"version": 1, "max_gap_s": MAX_BOOK_GAP_S}
 BACKFILL_PAGE_LIMIT = 100
 MAX_BACKFILL_PAGES = 20
 
@@ -705,6 +706,7 @@ async def capture(
         "observed_book_hours": {
             coin: round(sec / 3600.0, 4) for coin, sec in observed_book_s.items()
         },
+        "book_coverage_schema": BOOK_COVERAGE_SCHEMA,
         "connections": connections,
         "connection_stats": connection_stats,
         "connection_events_path": str(connections_path.resolve()),

@@ -22,6 +22,7 @@ from lighter_liquidity_profile import BANDS_BPS, NOTIONALS, profile_capture
 FIRST_DAY, LAST_DAY = "2026-11-13", "2026-12-03"  # discovery; do not extend into the holdout
 MIN_HOURS = 20.0
 MAX_BOOK_GAP_S = 5.0
+BOOK_COVERAGE_SCHEMA = {"version": 1, "max_gap_s": MAX_BOOK_GAP_S}
 SEGMENT = re.compile(r"lighter_lob_(\d{4})(\d\d)(\d\d)T\d{6}")
 
 
@@ -68,7 +69,13 @@ def _event_book_hours(segment: Path, summary: dict) -> float | None:
 def _observed_market_hours(segment: Path, summary: dict) -> dict[str, float]:
     expected = _expected_markets(summary)
     observed = summary.get("observed_book_hours")
-    if isinstance(observed, dict):
+    schema = summary.get("book_coverage_schema")
+    summary_is_compatible = (
+        isinstance(schema, dict)
+        and schema.get("version") == BOOK_COVERAGE_SCHEMA["version"]
+        and schema.get("max_gap_s") == BOOK_COVERAGE_SCHEMA["max_gap_s"]
+    )
+    if summary_is_compatible and isinstance(observed, dict):
         expected.update(coin for coin in observed if isinstance(coin, str))
         hours = {coin: max(0.0, float(observed.get(coin, 0.0))) for coin in expected}
     else:
@@ -101,7 +108,10 @@ def _judge(segment: Path) -> tuple[dict[str, float], list[str]]:
     try:
         s = json.loads((segment / "summary.json").read_text())
     except FileNotFoundError:
-        return {}, ["no summary"]
+        # A missing capture summary still leaves measurable events, but the
+        # segment remains invalid because its integrity metadata is absent.
+        coverage = _event_book_coverage(segment, {}) or {}
+        return coverage, ["no summary"]
     bad = []
     silence_only = bool(s["integrity_failures"]) and all(
         "book feed silent for" in str(failure).lower() for failure in s["integrity_failures"]

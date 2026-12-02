@@ -29,6 +29,21 @@ MAX_TICK_ERRORS = 5  # consecutive failed ticks before resting quotes are pulled
 # Venue poll interval (~15 s) + fill-lag bound (30 s): reconciles older than this
 # cannot represent an in-flight fill still lagging behind a position snapshot.
 RECONCILE_WATERMARK_TTL_S = 45.0
+FAILED_EMERGENCY_RETRY_INITIAL_S = 30.0
+FAILED_EMERGENCY_RETRY_MAX_S = 300.0
+
+
+def _is_untradeable_minimum_failure(response: object) -> bool:
+    """Recognize explicit base/lot-size failures; price-dependent notional stays retryable."""
+    if not isinstance(response, dict):
+        return False
+    reason = str(response.get("error_message") or response.get("message") or "").lower()
+    return (
+        "min_base_amount" in reason
+        or "min_size" in reason
+        or "below min size" in reason
+        or ("below minimum" in reason and "size" in reason)
+    )
 
 
 def _quote_price(
@@ -108,6 +123,10 @@ class Keeper:
         self._last_decision: Decision | None = None
         self._execution_intent_signature: tuple | None = None
         self._execution_intent_id: str | None = None
+        self._failed_emergency_signature: tuple | None = None
+        self._failed_emergency_retry_at: float | None = None
+        self._failed_emergency_retry_delay_s = 0.0
+        self._untradeable_emergency_signature: tuple | None = None
         # JSON-lines decision record — the shadow-mode artifact
         self._decision_log = open(decision_log_path, "a") if decision_log_path else None
 
@@ -377,22 +396,78 @@ class Keeper:
                 intent = dataclasses.replace(intent, target_inventory=self._inventory.position)
             if self.intent_transform is not None:
                 intent = self.intent_transform(decision, intent, self._inventory.position, mid)
+            failed_emergency_signature = None
+            suppress_failed_emergency = False
             if intent is not None and intent.quote is None:
                 signature = (decision, intent.target_inventory, intent.urgency, intent.strategy_hint)
-                if signature != self._execution_intent_signature or self._execution_intent_id is None:
+                failed_emergency_signature = (
+                    signature + (self._inventory.position,)
+                    if intent.urgency == "emergency" else None
+                )
+                suppress_failed_emergency = (
+                    failed_emergency_signature is not None
+                    and (
+                        failed_emergency_signature == self._untradeable_emergency_signature
+                        or failed_emergency_signature == self._failed_emergency_signature
+                        and self._failed_emergency_retry_at is not None
+                        and time.monotonic() < self._failed_emergency_retry_at
+                    )
+                )
+                if (failed_emergency_signature is not None
+                        and failed_emergency_signature != self._failed_emergency_signature):
+                    self._failed_emergency_signature = None
+                    self._failed_emergency_retry_at = None
+                    self._failed_emergency_retry_delay_s = 0.0
+                if (self._untradeable_emergency_signature is not None
+                        and failed_emergency_signature != self._untradeable_emergency_signature):
+                    self._untradeable_emergency_signature = None
+                if signature != self._execution_intent_signature or (
+                        self._execution_intent_id is None and not suppress_failed_emergency):
                     self._execution_intent_signature = signature
                     self._execution_intent_id = f"keeper:{coin}:{uuid.uuid4().hex[:12]}"
                 intent = dataclasses.replace(intent, client_id=self._execution_intent_id)
             else:
                 self._execution_intent_signature = None
                 self._execution_intent_id = None
+                self._failed_emergency_signature = None
+                self._failed_emergency_retry_at = None
+                self._failed_emergency_retry_delay_s = 0.0
+                self._untradeable_emergency_signature = None
             intent_sent = False
             if intent:
                 if self.shadow_mode:
                     logger.info("Shadow mode: logging intent without sending to OPMS")
-                else:
+                elif not suppress_failed_emergency:
                     response = await self.client.send_intent(intent)
                     intent_sent = True
+                    if (isinstance(response, dict) and response.get("status") == "failed"
+                            and failed_emergency_signature is not None):
+                        if _is_untradeable_minimum_failure(response):
+                            self._untradeable_emergency_signature = failed_emergency_signature
+                            self._failed_emergency_signature = None
+                            self._failed_emergency_retry_at = None
+                            self._failed_emergency_retry_delay_s = 0.0
+                        else:
+                            if self._failed_emergency_signature == failed_emergency_signature:
+                                delay = min(
+                                    max(self._failed_emergency_retry_delay_s,
+                                        FAILED_EMERGENCY_RETRY_INITIAL_S) * 2,
+                                    FAILED_EMERGENCY_RETRY_MAX_S,
+                                )
+                            else:
+                                delay = FAILED_EMERGENCY_RETRY_INITIAL_S
+                            self._failed_emergency_signature = failed_emergency_signature
+                            self._failed_emergency_retry_delay_s = delay
+                            self._failed_emergency_retry_at = time.monotonic() + delay
+                    elif (failed_emergency_signature is not None
+                          and failed_emergency_signature in {
+                              self._failed_emergency_signature,
+                              self._untradeable_emergency_signature,
+                          }):
+                        self._failed_emergency_signature = None
+                        self._failed_emergency_retry_at = None
+                        self._failed_emergency_retry_delay_s = 0.0
+                        self._untradeable_emergency_signature = None
                     if (isinstance(response, dict)
                             and response.get("status") in {"completed", "failed", "cancelled"}):
                         self._execution_intent_id = None

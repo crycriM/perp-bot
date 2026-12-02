@@ -40,6 +40,7 @@ def _write_segment(
         "stopped_early": False,
         "started_at_ms": started_ms,
         "finished_at_ms": finished_ms,
+        "book_coverage_schema": {"version": 1, "max_gap_s": 5.0},
         "observed_book_hours": {"ETH": duration_s / 3600.0 if observed_book_hours is None else observed_book_hours},
         "connection_stats": {"ETH": {"unrecovered_gaps": unrecovered_gaps}},
         "integrity_failures": [],
