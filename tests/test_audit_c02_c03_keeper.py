@@ -188,7 +188,7 @@ async def test_explicit_minimum_rejection_waits_for_position_change(monkeypatch)
     cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
     client = AsyncMock()
     client.send_intent = AsyncMock(return_value={
-        "status": "failed", "error_message": "Order notional 8.91 below minimum 10",
+        "status": "failed", "error_message": "Order size 0.0000 below minimum 0.0001",
     })
     position = Position(coin="BTC", position=0.006, equity=1000.0, margin_available=1000.0)
     client.get_positions.return_value = {"BTC": position}
