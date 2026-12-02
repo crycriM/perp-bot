@@ -102,3 +102,26 @@ async def test_keeper_preserves_emergency_exit_after_confirmed_positive_peak_los
     await keeper._tick()
 
     assert keeper._last_decision == Decision.EMERGENCY_EXIT
+
+
+@pytest.mark.asyncio
+async def test_keeper_suppresses_identical_failed_emergency_for_unchanged_position():
+    cfg = PerpPairConfig(coin="BTC", max_market_data_age_s=60.0)
+    client = AsyncMock()
+    client.send_intent = AsyncMock(return_value={"status": "failed"})
+    client.get_positions.return_value = {
+        "BTC": Position(coin="BTC", position=0.006, equity=1000.0, margin_available=1000.0),
+    }
+    keeper = Keeper(client, cfg, shadow_mode=False)
+    keeper._risk.evaluate = lambda **_kwargs: (Decision.EMERGENCY_EXIT, "emergency")
+    await keeper._on_snapshot({"ts": time.time(), "mid": 100.0})
+
+    await keeper._tick()
+    await keeper._tick()
+
+    assert client.send_intent.await_count == 1
+
+    # A changed authoritative position is a new actionable request.
+    client.get_positions.return_value["BTC"].position = 0.007
+    await keeper._tick()
+    assert client.send_intent.await_count == 2
