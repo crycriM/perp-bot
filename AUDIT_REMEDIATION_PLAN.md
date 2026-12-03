@@ -89,3 +89,16 @@ Addressed the final independent review findings on the specified isolated branch
 - **H1 reproduction:** the supplied `r_hb_multicycle.py` still shows the decision inventory lagging by 0.25 at the first equal stale read and by 0.10 after later fills until the 15-second cache update. The observer remains provisional while those values are ambiguous; the quote-suspension gate test verifies quoting stops while non-quoting close recovery remains allowed. Once venue and ledger reconcile, sizing becomes accurate and provisional mode clears. Snapshot-ahead fill handling remains covered by the existing no-double-position control. The stale numeric value is unavoidable without snapshot sequence/timestamp provenance, so it is held away from quote executors during the configured 45-second bound.
 - **Fix refs:** perp-bot `71f7bfd` (M1/M3) plus final test-shape correction `25e5132`; dex_executor `8865ec5`; HB `1b64d0d`; mm-core remains read-only `a0b00a7`.
 - No live/testnet venue access, orders, archive reads, credential access, installs, pushes, merges, or deployment were performed.
+
+## Post-review follow-ups: same-cycle quote gate and Lighter cancel reasons (2026-12-03)
+
+Scope: re-review of `5367705` / `8865ec5` / `1b64d0d`, items H1-R1 and M2 terminal recognition only. Red test commits precede the fixes.
+
+- **H1-R1, HB:** `PerpMMController.update_processed_data` now samples `position_is_provisional` again after `keeper._tick()` (or the unknown-equity position apply), so a reconcile created inside a cycle suspends quote executors in that same cycle. The pre-tick sample is still honoured. Reduce-only recovery routing is unchanged. When equity is also unknown the suspension reason now reads `position_reconcile_provisional`; quotes were already suspended there.
+- **H1-R1 red:** test `6672ecc`, a connected `update_processed_data` -> `determine_executor_actions` regression (known and unknown equity), 2 failed / 241 passed. It adds the Hummingbot stubs needed to import the real controller to `tests/conftest.py`. **Green:** fix `79d7312`.
+- **H1-R1 repro:** `r_hb_controller_cycles.py` scenario D now stops both quotes at t=15 (was t=20), so the t=17/19 fills are impossible; quoting resumes at t=65. Control scenario C (ordinary fills) is never suspended.
+- **M2, Lighter:** any `canceled-<reason>` inactive-order status is terminal `cancelled`; `in-progress`, `pending`, `open`, unrecognized values and absent orders stay non-terminal. Rounding, the child deadline, whole-close routing and reduce-only are unchanged.
+- **M2 red:** test `e6f3d30`, the lighter-sdk 1.1.4 `Order.status` vocabulary on a terminal IOC partial, 12 failed / 6 passed. **Green:** fix `b7bbff9`.
+- **M2 repro:** `r_m1_m2_twap.py` `canceled-*` partials now end after 1 inactive-orders call (0.3 s, was 46 calls / 10 s); `open` and absent still hit the bounded 10 s timeout.
+- **Full suites, isolated source overlays:** perp-bot **263 passed, 1 skipped**; dex_executor **314 passed, 8 skipped**; HB **243 passed**; mm-core read-only `a0b00a7` **272 passed**.
+- Synthetic only; no testnet evidence for the status payloads Lighter actually returns. M1-a, M1-b, H1-R2 to R4 and other listed limitations remain open. No venue calls, credential or archive access, installs, pushes, merges or deployment.
