@@ -124,6 +124,18 @@ def test_fails_when_market_is_not_perp():
         snap.build_snapshot(json.dumps(payload).encode("utf-8"), fetched_at="2026-12-06T23:44:45Z")
 
 
+def test_ignores_duplicate_non_target_markets():
+    import snapshot_lighter_rules as snap
+
+    payload = _load_fixture()
+    payload["order_book_details"].extend([
+        {"symbol": "ASELS", "market_id": 10635, "market_type": "perp", "status": "active"},
+        {"symbol": "ASELS", "market_id": 8286, "market_type": "perp", "status": "inactive"},
+    ])
+    result = snap.build_snapshot(json.dumps(payload).encode("utf-8"), fetched_at="2026-12-06T23:44:45Z")
+    assert set(result["markets"]) == set(EXPECTED_19)
+
+
 def test_fetches_from_mainnet_rest_when_input_absent(tmp_path, monkeypatch):
     import snapshot_lighter_rules as snap
 
