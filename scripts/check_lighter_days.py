@@ -15,6 +15,7 @@ import argparse
 import gzip
 import json
 import re
+import zlib
 from pathlib import Path
 
 from lighter_liquidity_profile import BANDS_BPS, NOTIONALS, profile_capture
@@ -42,22 +43,25 @@ def _event_book_coverage(segment: Path, summary: dict) -> dict[str, float] | Non
     opener = gzip.open if path.suffix == ".gz" else open
     previous: dict[str, int] = {}
     covered: dict[str, float] = {coin: 0.0 for coin in markets}
-    with opener(path, "rt") as stream:
-        for line in stream:
-            record = json.loads(line)
-            data = record.get("data")
-            if record.get("channel") != "l2Book" or not isinstance(data, dict):
-                continue
-            coin = data.get("coin")
-            received = record.get("received_at_ms")
-            if not isinstance(coin, str) or not isinstance(received, int):
-                continue
-            covered.setdefault(coin, 0.0)
-            if coin in previous:
-                gap = (received - previous[coin]) / 1000.0
-                if gap > 0:
-                    covered[coin] = covered.get(coin, 0.0) + min(gap, MAX_BOOK_GAP_S)
-            previous[coin] = received
+    try:
+        with opener(path, "rt") as stream:
+            for line in stream:
+                record = json.loads(line)
+                data = record.get("data")
+                if record.get("channel") != "l2Book" or not isinstance(data, dict):
+                    continue
+                coin = data.get("coin")
+                received = record.get("received_at_ms")
+                if not isinstance(coin, str) or not isinstance(received, int):
+                    continue
+                covered.setdefault(coin, 0.0)
+                if coin in previous:
+                    gap = (received - previous[coin]) / 1000.0
+                    if gap > 0:
+                        covered[coin] = covered.get(coin, 0.0) + min(gap, MAX_BOOK_GAP_S)
+                previous[coin] = received
+    except (EOFError, zlib.error, OSError):
+        pass
     return {coin: seconds / 3600.0 for coin, seconds in covered.items()}
 
 
