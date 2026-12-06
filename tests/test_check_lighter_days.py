@@ -54,8 +54,12 @@ def test_verdicts_follow_protocol_and_erratum_2(tmp_path):
     _segment(tmp_path, "20261125T000001", integrity=["x"])
     days, calls = _run(tmp_path)
     assert {d: r["valid"] for d, r in days.items()} == {
-        "2026-11-13": True, "2026-11-14": False, "2026-11-19": True, "2026-11-20": False,
+        "2026-11-13": True, "2026-11-14": False, "2026-11-19": True, "2026-11-20": True,
         "2026-11-22": False, "2026-11-23": False, "2026-11-24": False, "2026-11-25": False}
+    assert days["2026-11-13"]["valid_markets"] == ["ETH"]
+    assert days["2026-11-19"]["valid_markets"] == ["ETH"]
+    assert days["2026-11-20"]["valid_markets"] == []
+    assert days["2026-11-22"]["valid_markets"] == []
     assert "no summary" in days["2026-11-14"]["reason"]
     assert days["2026-11-19"]["hours"] == 23.91
     assert "lighter_lob_20261119T000007" not in calls             # stubs are not profiled
@@ -225,7 +229,8 @@ def test_missing_book_evidence_does_not_fall_back_to_process_wall_time(tmp_path)
     rows, _ = _run(tmp_path)
 
     assert rows["2026-12-02"]["hours"] == 0.0
-    assert rows["2026-12-02"]["valid"] is False
+    assert rows["2026-12-02"]["valid"] is True
+    assert rows["2026-12-02"]["valid_markets"] == []
 
 
 def test_normal_six_second_book_cadence_counts_capped_coverage(tmp_path):
@@ -287,3 +292,93 @@ def test_missing_summary_still_derives_tape_coverage_but_keeps_segment_invalid(t
 
     assert coverage["ETH"] == pytest.approx(4.0, abs=0.002)
     assert "no summary" in failures
+
+
+def test_erratum_6_quiet_market_does_not_void_dense_markets_and_schemas_agree(tmp_path):
+    legacy_root = tmp_path / "legacy"
+    new_root = tmp_path / "new"
+    legacy_root.mkdir()
+    new_root.mkdir()
+
+    # Legacy tape: ETH and SOL every 2 s (24 h), XAU every 8 s (24 * 5/8 = 15 h).
+    legacy_seg = _segment(legacy_root, "20261115T000000", hours=24.0)
+    legacy_summary = json.loads((legacy_seg / "summary.json").read_text())
+    legacy_summary.pop("observed_book_hours")
+    legacy_summary.pop("book_coverage_schema")
+    legacy_summary["symbols"] = ["ETH", "SOL", "XAU"]
+    legacy_summary["connection_stats"] = {c: {"unrecovered_gaps": 0} for c in ("ETH", "SOL", "XAU")}
+    legacy_summary["finished_at_ms"] = 24 * 3600 * 1000
+    (legacy_seg / "summary.json").write_text(json.dumps(legacy_summary))
+    with (legacy_seg / "events.jsonl").open("w") as stream:
+        for coin in ("ETH", "SOL"):
+            for sec in range(0, 24 * 3600 + 1, 2):
+                stream.write(json.dumps({
+                    "received_at_ms": sec * 1000, "channel": "l2Book", "data": {"coin": coin},
+                }) + "\n")
+        for sec in range(0, 24 * 3600 + 1, 8):
+            stream.write(json.dumps({
+                "received_at_ms": sec * 1000, "channel": "l2Book", "data": {"coin": "XAU"},
+            }) + "\n")
+
+    # New schema: same per-market hours recorded in summary, with XAU silence-only integrity flag.
+    new_seg = _segment(
+        new_root, "20261115T000000", hours=24.0, passed=False,
+        integrity=("XAU: book feed silent for 8.0s",),
+    )
+    new_summary = json.loads((new_seg / "summary.json").read_text())
+    new_summary["symbols"] = ["ETH", "SOL", "XAU"]
+    new_summary["connection_stats"] = {c: {"unrecovered_gaps": 0} for c in ("ETH", "SOL", "XAU")}
+    new_summary["counts"] = {c: {"books": 100, "trades": 10} for c in ("ETH", "SOL", "XAU")}
+    new_summary["observed_book_hours"] = {"ETH": 24.0, "SOL": 24.0, "XAU": 15.0}
+    (new_seg / "summary.json").write_text(json.dumps(new_summary))
+
+    legacy_row = _run(legacy_root)[0]["2026-11-15"]
+    new_row = _run(new_root)[0]["2026-11-15"]
+
+    for row in (legacy_row, new_row):
+        assert row["valid"] is True
+        assert row["hours"] == 15.0
+        assert row["valid_markets"] == ["ETH", "SOL"]
+        assert row["market_hours"]["ETH"] == pytest.approx(24.0)
+        assert row["market_hours"]["SOL"] == pytest.approx(24.0)
+        assert row["market_hours"]["XAU"] == pytest.approx(15.0)
+    assert legacy_row["market_hours"] == pytest.approx(new_row["market_hours"])
+    assert legacy_row["valid_markets"] == new_row["valid_markets"]
+
+
+def test_erratum_6_segment_failure_voids_day_for_every_market(tmp_path):
+    seg = _segment(tmp_path, "20261116T000000", hours=24.0)
+    summary = json.loads((seg / "summary.json").read_text())
+    summary["symbols"] = ["ETH", "SOL", "XAU"]
+    summary["observed_book_hours"] = {"ETH": 24.0, "SOL": 24.0, "XAU": 15.0}
+    summary["connection_stats"] = {
+        "ETH": {"unrecovered_gaps": 0},
+        "SOL": {"unrecovered_gaps": 0},
+        "XAU": {"unrecovered_gaps": 1},
+    }
+    (seg / "summary.json").write_text(json.dumps(summary))
+
+    row = _run(tmp_path)[0]["2026-11-16"]
+
+    assert row["valid"] is False
+    assert row["valid_markets"] == []
+    assert "unrecovered gaps" in row["reason"]
+
+
+def test_daily_ledger_tsv_includes_valid_markets_count_and_short_markets(tmp_path, monkeypatch):
+    import check_lighter_days as cld
+
+    seg = _segment(tmp_path, "20261117T000000", hours=24.0)
+    summary = json.loads((seg / "summary.json").read_text())
+    summary["symbols"] = ["ETH", "SOL", "XAU"]
+    summary["observed_book_hours"] = {"ETH": 24.0, "SOL": 24.0, "XAU": 15.0}
+    summary["connection_stats"] = {c: {"unrecovered_gaps": 0} for c in ("ETH", "SOL", "XAU")}
+    (seg / "summary.json").write_text(json.dumps(summary))
+    (seg / "liquidity_profile.json").write_text("{}")
+
+    monkeypatch.setattr(sys, "argv", ["check_lighter_days.py", "--archive", str(tmp_path)])
+    assert cld.main() == 0
+
+    lines = (tmp_path / "daily_ledger.tsv").read_text().splitlines()
+    assert lines[0] == "day\tverdict\thours\tsegments\treason\tvalid_markets_count\tshort_markets"
+    assert lines[1] == "2026-11-17\tvalid\t15.0\t1\t\t2\tXAU=15.0"

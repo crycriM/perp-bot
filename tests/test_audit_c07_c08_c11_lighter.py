@@ -79,7 +79,7 @@ def test_audit_c07_zero_span_profile_does_not_pass_day_ledger(tmp_path):
     )
     rows = cld.build_ledger(tmp_path, profiler=lambda seg: None)
     assert len(rows) == 1
-    assert rows[0]["valid"] is False
+    assert rows[0]["valid_markets"] == []
     assert rows[0]["hours"] == 0.0
 
 
@@ -150,7 +150,7 @@ def test_audit_c07_first_pass_unprofiled_silent_segment_is_invalid(tmp_path):
 
     rows = cld.build_ledger(tmp_path, profiler=_fake_profiler)
     assert len(rows) == 1
-    assert rows[0]["valid"] is False
+    assert rows[0]["valid_markets"] == []
     assert rows[0]["hours"] == 0.0
 
 
