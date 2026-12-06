@@ -43,6 +43,7 @@ async def replay_candidate(
     policy: dict | None = None,
     funding: list | None = None,
     flatten_at_end: bool = True,
+    drop_every_second_fill: bool = False,
 ) -> dict:
     if not data.books:
         raise ValueError(f"no L2 books available for {coin}")
@@ -62,6 +63,7 @@ async def replay_candidate(
         decision_interval_s=decision_interval_s,
         quote_refresh_s=quote_refresh_s,
         flatten_at_end=flatten_at_end,
+        drop_every_second_fill=drop_every_second_fill,
     )
     backtest.set_strategy(Strategy(config))
     for book in data.books:

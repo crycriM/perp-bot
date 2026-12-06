@@ -106,6 +106,7 @@ class Backtest:
         decision_interval_s: float | None = None,
         quote_refresh_s: float | None = None,
         flatten_at_end: bool = False,
+        drop_every_second_fill: bool = False,
     ):
         if decision_interval_s is not None and decision_interval_s <= 0:
             raise ValueError("decision_interval_s must be positive")
@@ -116,6 +117,8 @@ class Backtest:
         self._decision_interval_s = decision_interval_s
         self._quote_refresh_s = quote_refresh_s
         self._flatten_at_end = flatten_at_end
+        self._drop_every_second_fill = bool(drop_every_second_fill)
+        self._eligible_maker_fill_count = 0
         self._trades: list[Backtrade] = []
         self._funding_events: list = []
         self._snapshots: list[MarketSnapshot] = []
@@ -207,6 +210,16 @@ class Backtest:
                 if fill_size <= 0:
                     continue
 
+            if fill_size <= 0:
+                remaining.append(order)
+                continue
+
+            self._eligible_maker_fill_count += 1
+            if self._drop_every_second_fill and self._eligible_maker_fill_count % 2 == 0:
+                trade.size -= fill_size
+                remaining.append(order)
+                continue
+
             if is_ask_hit:
                 filled.append(BacktestFill(side="ask", price=order["price"], size=fill_size))
                 order["size"] -= fill_size
@@ -249,6 +262,7 @@ class Backtest:
         self._peak_equity = -float("inf")
         self._max_drawdown = 0.0
         self._peak_margin_fraction = 0.0
+        self._eligible_maker_fill_count = 0
         decision_interval_s = self._decision_interval_s or tick_s
         quote_refresh_s = self._quote_refresh_s or decision_interval_s
         last_decision_ts = t0 - decision_interval_s
@@ -501,6 +515,7 @@ class Backtest:
             "net_edge_bps": net_edge_bps,
             "max_drawdown": max_dd,
             "n_fills": len(self._fills),
+            "gross_notional": gross,
             "spread_capture": breakdown.spread_capture,
             "markout_pnl": breakdown.markout_pnl,
             "markout_ratio": markout_ratio,
