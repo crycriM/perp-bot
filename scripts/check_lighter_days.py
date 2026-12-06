@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-"""Judge each offloaded capture day against Protocol v1 (+ Erratum 2) and profile new segments.
+"""Judge each offloaded capture day against Protocol v1 (+ Erratum 2, Erratum 6) and profile new segments.
 
 Rewrites ``<archive>/daily_ledger.tsv`` (one line per UTC day) and prints the lines that changed.
-A day is valid when every segment of it has a passing ``summary.json`` with 0 unrecovered gaps and
-0 integrity failures and passing funding, and every expected market has >= 20 h of observed books.
-Days outside the
-discovery window are never opened: the 12-04..12-10 holdout stays sealed.
+A day is segment-valid when every segment of it has a passing ``summary.json`` with 0 unrecovered
+gaps, 0 integrity failures, and passing funding. Under Erratum 6, the 20 h observed book-time gate
+is applied per market on segment-valid days. Days outside the discovery window are never opened:
+the 12-04..12-10 holdout stays sealed.
 Run from cron: ``flock -n <lock> nice -n 19 .venv/bin/python scripts/check_lighter_days.py``.
 """
 
@@ -166,12 +166,36 @@ def build_ledger(archive: Path, profiler=_profile) -> list[dict]:
             for coin, hours in coverage.items():
                 market_hours[coin] = market_hours.get(coin, 0.0) + hours
             reasons += [f"{segment.name[-6:]}: {r}" for r in bad]
+        segment_valid = not reasons
         total = min(market_hours.values(), default=0.0)
-        if total < MIN_HOURS:
-            reasons.append(f"book time {total:.1f} h < {MIN_HOURS:.0f} h")
-        rows.append({"day": day, "valid": not reasons, "hours": round(total, 2),
-                     "segments": len(segments), "reason": "; ".join(reasons + unprofiled)})
+        sorted_market_hours = dict(sorted(market_hours.items()))
+        valid_markets = (
+            [coin for coin, hours in sorted_market_hours.items() if hours >= MIN_HOURS]
+            if segment_valid
+            else []
+        )
+        rows.append({
+            "day": day,
+            "valid": segment_valid,
+            "hours": round(total, 2),
+            "segments": len(segments),
+            "reason": "; ".join(reasons + unprofiled),
+            "market_hours": sorted_market_hours,
+            "valid_markets": valid_markets,
+        })
     return rows
+
+
+def _format_ledger_line(row: dict) -> str:
+    short_markets = ",".join(
+        f"{coin}={hours:.1f}"
+        for coin, hours in sorted(row.get("market_hours", {}).items())
+        if hours < MIN_HOURS
+    )
+    return (
+        f"{row['day']}\t{'valid' if row['valid'] else 'INVALID'}\t{row['hours']}\t"
+        f"{row['segments']}\t{row['reason']}\t{len(row.get('valid_markets', ()))}\t{short_markets}"
+    )
 
 
 def main() -> int:
@@ -181,14 +205,14 @@ def main() -> int:
     if not archive.is_dir():
         return 0  # disk not mounted; the next run catches up
     rows = build_ledger(archive)
-    lines = [f"{r['day']}\t{'valid' if r['valid'] else 'INVALID'}\t{r['hours']}\t{r['segments']}\t{r['reason']}"
-             for r in rows]
+    lines = [_format_ledger_line(r) for r in rows]
     ledger = archive / "daily_ledger.tsv"
     seen = set(ledger.read_text().splitlines()) if ledger.exists() else set()
     for line in lines:
         if line not in seen:
             print(line)
-    ledger.write_text("\n".join(["day\tverdict\thours\tsegments\treason", *lines]) + "\n")
+    header = "day\tverdict\thours\tsegments\treason\tvalid_markets_count\tshort_markets"
+    ledger.write_text("\n".join([header, *lines]) + "\n")
     return 0
 
 

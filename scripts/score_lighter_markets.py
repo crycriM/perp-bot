@@ -150,6 +150,16 @@ def score_archive(archive: Path, minimum_days: int = MIN_VALID_DAYS) -> dict[str
     archive = Path(archive)
     ledger = build_ledger(archive, profiler=_no_profile) if archive.is_dir() else []
     valid_days = {row["day"] for row in ledger if row.get("valid")}
+    valid_markets_by_day = {
+        row["day"]: set(row.get("valid_markets", ()))
+        for row in ledger
+        if row.get("valid")
+    }
+    market_hours_by_day = {
+        row["day"]: dict(row.get("market_hours", {}))
+        for row in ledger
+        if row.get("valid")
+    }
     invalid_days = [
         {"day": row.get("day"), "hours": row.get("hours"), "reason": row.get("reason", "")}
         for row in ledger
@@ -167,33 +177,55 @@ def score_archive(archive: Path, minimum_days: int = MIN_VALID_DAYS) -> dict[str
                 segments_by_day.setdefault(day, []).append(segment)
 
     raw_daily: dict[str, list[dict[str, Any]]] = {}
+    profiled_days: set[str] = set()
+    profiled_days_by_market: dict[str, set[str]] = {}
+    seen_markets: set[str] = set()
     for day in sorted(valid_days):
+        seen_markets.update(market_hours_by_day.get(day, ()))
+        day_valid_markets = valid_markets_by_day.get(day, set())
         for segment in segments_by_day.get(day, []):
             try:
-                start = int(json.loads((segment / "summary.json").read_text())["started_at_ms"])
-                finish = int(json.loads((segment / "summary.json").read_text())["finished_at_ms"])
+                summary_data = json.loads((segment / "summary.json").read_text())
+                start = int(summary_data["started_at_ms"])
+                finish = int(summary_data["finished_at_ms"])
                 segment_hours = max(0.0, (finish - start) / 3_600_000)
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
                 continue
             profile = _read_profile(segment)
             if profile is None:
                 continue
+            profiled_days.add(day)
             for market, values in _segment_values(profile, segment_hours).items():
-                raw_daily.setdefault(market, []).append({"day": day, **values})
+                seen_markets.add(market)
+                profiled_days_by_market.setdefault(market, set()).add(day)
+                if market in day_valid_markets:
+                    raw_daily.setdefault(market, []).append({"day": day, **values})
 
     markets: dict[str, Any] = {}
-    all_markets = sorted(raw_daily)
+    all_markets = sorted(seen_markets)
     for market in all_markets:
         by_day: dict[str, list[dict[str, float | None]]] = {}
-        for row in raw_daily[market]:
+        for row in raw_daily.get(market, ()):
             by_day.setdefault(row["day"], []).append(row)
 
         daily = []
         for day in sorted(valid_days):
+            if market not in valid_markets_by_day.get(day, set()):
+                continue
             rows = by_day.get(day, [])
             if not rows:
                 continue
             daily.append({"day": day, **_weighted_daily(rows)})
+
+        short_days = [
+            day
+            for day in sorted(valid_days)
+            if market not in valid_markets_by_day.get(day, set())
+            and (
+                market in market_hours_by_day.get(day, {})
+                or day in profiled_days_by_market.get(market, set())
+            )
+        ]
 
         s5_days = [row for row in daily if row["s5_bps"] is not None]
         missing_s5_days = [row["day"] for row in daily if row["s5_bps"] is None]
@@ -207,12 +239,20 @@ def score_archive(archive: Path, minimum_days: int = MIN_VALID_DAYS) -> dict[str
             if mean_touch not in (None, 0)
             else None
         )
-        valid_day_count = len(daily)  # per market: valid days it has data for
+        day_list = [row["day"] for row in daily]
+        valid_day_count = len(day_list)  # per market: segment-valid days with >= 20h and profile data
+        split = (2 * valid_day_count) // 3
+        train_days = day_list[:split]
+        validation_days = day_list[split:]
         scored = valid_day_count >= minimum_days
 
         markets[market] = {
             "status": "scored" if scored else "unscored",
+            "scored": scored,
             "valid_days": valid_day_count,
+            "short_days": short_days,
+            "train_days": train_days,
+            "validation_days": validation_days,
             "s5_bps": _median([row["s5_bps"] for row in s5_days]),
             "f_usd_per_hour": _median(rates),
             "v": v,
@@ -265,15 +305,22 @@ def score_archive(archive: Path, minimum_days: int = MIN_VALID_DAYS) -> dict[str
         group = min(2, (index * 3) // count) if count else 0
         markets[market]["cohort"] = ("high", "mid", "low")[group]
 
+    short_days_by_market = {
+        market: data["short_days"]
+        for market, data in markets.items()
+        if data["short_days"]
+    }
+
     return {
         "protocol": "Protocol v1 (2026-11-19)",
         "window": {"first_day": FIRST_DAY, "last_day": LAST_DAY},
-        "status": "scored" if len(valid_days) >= minimum_days else "provisional",
+        "status": "scored" if any(data["scored"] for data in markets.values()) else "provisional",
         "valid_days": len(valid_days),
         "minimum_valid_days": minimum_days,
         "invalid_days": invalid_days,
+        "short_days_by_market": short_days_by_market,
         # valid days with no readable profile at all: run check_lighter_days.py first
-        "unprofiled_days": sorted(valid_days - {row["day"] for rows in raw_daily.values() for row in rows}),
+        "unprofiled_days": sorted(valid_days - profiled_days),
         "markets": markets,
     }
 
@@ -289,13 +336,13 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"Status: **{result['status']}** ({result['valid_days']} valid discovery days; "
         f"{result['minimum_valid_days']} required).",
         "",
-        "| Market | Label / cohort | Valid days | S5 (bps) | F (USD/h) | V | Mean $5k fillable | Candidate | Missing S5 days | L |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+        "| Market | Label / cohort | Valid days | Short days | S5 (bps) | F (USD/h) | V | Mean $5k fillable | Candidate | Missing S5 days | L |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
     ]
     for market, data in sorted(result["markets"].items()):
         label = data["cohort"] or data["label"]
         lines.append(
-            f"| {market} | {label} | {data['valid_days']} | {_fmt(data['s5_bps'])} | "
+            f"| {market} | {label} | {data['valid_days']} | {len(data['short_days'])} | {_fmt(data['s5_bps'])} | "
             f"{_fmt(data['f_usd_per_hour'], 1)} | {_fmt(data['v'])} | "
             f"{_fmt(data['mean_fillable_frac_5k'])} | "
             f"{'yes' if data['candidate'] else 'no'} | "
@@ -303,6 +350,13 @@ def render_markdown(result: dict[str, Any]) -> str:
         )
     if result["unprofiled_days"]:
         lines.extend(["", f"WARNING, valid days without a profile: {', '.join(result['unprofiled_days'])}"])
+    short_by_market = result.get("short_days_by_market") or {}
+    if short_by_market:
+        lines.extend(["", "Short days (< 20 h observed book time):"])
+        lines.extend(
+            f"- {market}: {len(days)} ({', '.join(days)})"
+            for market, days in sorted(short_by_market.items())
+        )
     lines.extend(["", "Invalid days:"])
     if result["invalid_days"]:
         lines.extend(
