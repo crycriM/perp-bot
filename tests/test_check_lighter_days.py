@@ -382,3 +382,41 @@ def test_daily_ledger_tsv_includes_valid_markets_count_and_short_markets(tmp_pat
     lines = (tmp_path / "daily_ledger.tsv").read_text().splitlines()
     assert lines[0] == "day\tverdict\thours\tsegments\treason\tvalid_markets_count\tshort_markets"
     assert lines[1] == "2026-11-17\tvalid\t15.0\t1\t\t2\tXAU=15.0"
+
+
+def test_truncated_gzip_without_or_with_summary_does_not_crash_ledger(tmp_path):
+    import gzip
+    import check_lighter_days as cld
+
+    payload = "".join(
+        json.dumps({"received_at_ms": sec * 1000, "channel": "l2Book", "data": {"coin": "ETH"}}) + "\n"
+        for sec in range(0, 10, 2)  # 4 intervals * 2s = 8s readable before truncation
+    ).encode()
+    truncated_gz = gzip.compress(payload)[:-8]  # drop gzip trailer -> EOFError on stream read
+
+    # Case 1: incomplete segment with no summary.json and truncated events.jsonl.gz
+    seg_no_summary = tmp_path / "lighter_lob_20261113T000005"
+    seg_no_summary.mkdir()
+    (seg_no_summary / "events.jsonl.gz").write_bytes(truncated_gz)
+    (seg_no_summary / "DONE").write_text("capture_rc=1\n")
+
+    # Case 2: legacy segment WITH summary.json and truncated events.jsonl.gz
+    seg_with_summary = _segment(tmp_path, "20261114T000005", hours=1.0)
+    summary = json.loads((seg_with_summary / "summary.json").read_text())
+    summary.pop("observed_book_hours")
+    summary.pop("book_coverage_schema")
+    (seg_with_summary / "summary.json").write_text(json.dumps(summary))
+    (seg_with_summary / "events.jsonl.gz").write_bytes(truncated_gz)
+
+    rows = {r["day"]: r for r in cld.build_ledger(tmp_path, profiler=lambda _seg: None)}
+
+    row_13 = rows["2026-11-13"]
+    assert row_13["valid"] is False
+    assert row_13["valid_markets"] == []
+    assert "no summary" in row_13["reason"]
+    assert row_13["market_hours"]["ETH"] == pytest.approx(8.0 / 3600.0)
+
+    row_14 = rows["2026-11-14"]
+    assert row_14["valid"] is True
+    assert row_14["valid_markets"] == []
+    assert row_14["market_hours"]["ETH"] == pytest.approx(8.0 / 3600.0)
