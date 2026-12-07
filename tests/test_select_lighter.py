@@ -516,6 +516,8 @@ def test_dropped_market_when_fewer_than_half_train_days_succeed(tmp_path):
         archive,
         "2026-11-18",
         _synthetic_coin_events("ETH", "2026-11-18", 2000.0) + _synthetic_coin_events("AERO", "2026-11-18", 1.0),
+        funding={"ETH": [(_day_base_ms("2026-11-18") // 1000 + 3600, 0.0001)],
+                 "AERO": [(_day_base_ms("2026-11-18") // 1000 + 3600, -0.0001)]},
     )
 
     scores_path = _make_scores_file(
@@ -706,3 +708,271 @@ def test_dead_worker_preserves_finished_artifacts_exits_nonzero_and_reruns_on_re
     assert (out / "selection.json").is_file()
     report = json.loads((out / "selection.json").read_text())
     assert set(report["markets"]) == {"ETH", "AERO"}
+
+
+def test_estimate_worker_propagates_infrastructure_errors_and_records_estimator_errors(tmp_path, monkeypatch):
+    archive, scores_path, rules_path = _build_fixture_archive(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+
+    # Prepare split cache for 2026-11-15.
+    import split_lighter_day
+    split_lighter_day.split_day("2026-11-15", archive=archive, cache=cache)
+    art = out / "estimates" / "ETH" / "2026-11-15.json"
+
+    def make_job(capture_path: Path) -> dict:
+        return {
+            "id": "est:ETH:2026-11-15",
+            "market": "ETH",
+            "day": "2026-11-15",
+            "capture_path": str(capture_path),
+            "artifact_path": str(art),
+            "mem_gb": 0.5,
+        }
+
+    # Missing capture file propagates without writing artifact.
+    with pytest.raises(FileNotFoundError):
+        sel._estimate_worker(make_job(cache / "2026-11-15" / "MISSING.jsonl.gz"))
+    assert not art.exists()
+
+    # Bad gzip file propagates without writing artifact.
+    bad_gz = tmp_path / "bad.jsonl.gz"
+    bad_gz.write_bytes(b"not a gzip stream")
+    with pytest.raises(OSError):
+        sel._estimate_worker(make_job(bad_gz))
+    assert not art.exists()
+
+    # Load-time EOFError / MemoryError / OSError propagate without writing artifact.
+    for exc_cls in (EOFError, MemoryError, OSError):
+        monkeypatch.setattr(sel, "load_lob_capture", lambda *a, _e=exc_cls, **kw: (_ for _ in ()).throw(_e("load boom")))
+        with pytest.raises(exc_cls):
+            sel._estimate_worker(make_job(cache / "2026-11-15" / "ETH.jsonl.gz"))
+        assert not art.exists()
+
+    # Restore real loader; MemoryError / OSError during estimate_parameters propagate without artifact.
+    from perp_bot.hl_lob import load_lob_capture
+    monkeypatch.setattr(sel, "load_lob_capture", load_lob_capture)
+    for exc_cls in (MemoryError, OSError):
+        monkeypatch.setattr(sel, "estimate_parameters", lambda *a, _e=exc_cls, **kw: (_ for _ in ()).throw(_e("est infra")))
+        with pytest.raises(exc_cls):
+            sel._estimate_worker(make_job(cache / "2026-11-15" / "ETH.jsonl.gz"))
+        assert not art.exists()
+
+    # Non-infra ValueError during estimate_parameters IS recorded as an error artifact.
+    monkeypatch.setattr(sel, "estimate_parameters", lambda *a, **kw: (_ for _ in ()).throw(ValueError("bad intensity")))
+    res = sel._estimate_worker(make_job(cache / "2026-11-15" / "ETH.jsonl.gz"))
+    assert res["status"] == "error"
+    assert art.is_file()
+    assert json.loads(art.read_text())["status"] == "error"
+
+
+def test_validate_worker_propagates_infrastructure_errors_and_missing_empty_funding(tmp_path, monkeypatch):
+    archive, scores_path, rules_path = _build_fixture_archive(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+
+    import split_lighter_day
+    split_lighter_day.split_day("2026-11-17", archive=archive, cache=cache)
+    cap_path = cache / "2026-11-17" / "ETH.jsonl.gz"
+    fund_path = cache / "2026-11-17" / "ETH_funding.csv"
+    art_path = out / "validation" / "ETH" / "2026-11-17" / "fixed_3.json"
+
+    specs = _candidate_specs()[:1]
+    job = {
+        "id": "val:ETH:2026-11-17",
+        "market": "ETH",
+        "day": "2026-11-17",
+        "capture_path": str(cap_path),
+        "funding_path": str(fund_path),
+        "common_policy": {
+            "exchange": "lighter", "target_inventory": 0, "leverage": 4,
+            "size_step": 0.0001, "max_market_data_age_s": 2, "min_quote_notional": 10.0,
+            "maker_fee_bps": 0.0, "taker_fee_bps": 0.0, "min_edge_bps": 3.0,
+            "quote_reprice_bps": 2, "quote_post_only_buffer_bps": 1,
+            "cancel_latency_s": 1.026, "place_latency_s": 0.716, "close_slippage_bps": 2.0,
+        },
+        "common": {
+            "coin": "ETH", "quote_size": 0.05, "price_tick": 0.01, "start_equity": 300.0,
+            "tick_s": 0.25, "decision_interval_s": 1.0, "quote_refresh_s": 5.0,
+            "max_position_multiple": 5, "flatten_at_end": True,
+        },
+        "candidates": [{**specs[0], "artifact_path": str(art_path)}],
+        "mem_gb": 0.5,
+    }
+
+    # Missing funding CSV propagates, no artifact written.
+    saved_funding = fund_path.read_text()
+    fund_path.unlink()
+    with pytest.raises(FileNotFoundError):
+        sel._validate_worker(job)
+    assert not art_path.exists()
+
+    # Empty (header-only) funding CSV propagates, no artifact written.
+    fund_path.write_text("ts,rate\n")
+    with pytest.raises(ValueError, match="funding"):
+        sel._validate_worker(job)
+    assert not art_path.exists()
+    fund_path.write_text(saved_funding)
+
+    # Bad gzip / EOFError / MemoryError / OSError during load propagate, no artifact written.
+    for exc_cls in (EOFError, MemoryError, OSError):
+        monkeypatch.setattr(sel, "load_lob_capture", lambda *a, _e=exc_cls, **kw: (_ for _ in ()).throw(_e("load boom")))
+        with pytest.raises(exc_cls):
+            sel._validate_worker(job)
+        assert not art_path.exists()
+
+    from perp_bot.hl_lob import load_lob_capture
+    monkeypatch.setattr(sel, "load_lob_capture", load_lob_capture)
+
+    # MemoryError / OSError during replay_candidate propagate, no artifact written.
+    for exc_cls in (MemoryError, OSError):
+        async def infra_boom(*a, _e=exc_cls, **kw):
+            raise _e("replay infra")
+        monkeypatch.setattr(sel, "replay_candidate", infra_boom)
+        with pytest.raises(exc_cls):
+            sel._validate_worker(job)
+        assert not art_path.exists()
+
+    # End-to-end: missing funding fails worker (exit nonzero, no artifact), restoring funding allows resume to succeed.
+    fund_path.unlink()
+    rc = sel.main([
+        "--scores", str(scores_path),
+        "--rules", str(rules_path),
+        "--archive", str(archive),
+        "--cache", str(cache),
+        "--out", str(out),
+        "--markets", "ETH",
+        "--workers", "1",
+        "--mem-budget-gb", "4.0",
+    ])
+    assert rc != 0
+    assert not art_path.exists()
+    assert not (out / "selection.json").exists()
+
+    fund_path.write_text(saved_funding)
+    rc2 = sel.main([
+        "--scores", str(scores_path),
+        "--rules", str(rules_path),
+        "--archive", str(archive),
+        "--cache", str(cache),
+        "--out", str(out),
+        "--markets", "ETH",
+        "--workers", "1",
+        "--mem-budget-gb", "4.0",
+    ])
+    assert rc2 == 0
+    assert art_path.is_file()
+    assert (out / "selection.json").is_file()
+
+
+def test_resume_guard_run_config_and_manifest_segments_in_selection(tmp_path, monkeypatch):
+    archive, scores_path, rules_path = _build_fixture_archive(tmp_path)
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+
+    # Existing estimates or validation artifacts without run_config.json -> refuse before doing any work.
+    bad_out = tmp_path / "bad_out"
+    (bad_out / "estimates" / "ETH").mkdir(parents=True)
+    (bad_out / "estimates" / "ETH" / "2026-11-15.json").write_text("{}\n")
+    split_called = []
+    orig_split = sel.split_lighter_day.split_day
+    monkeypatch.setattr(sel.split_lighter_day, "split_day", lambda *a, **kw: split_called.append(1) or orig_split(*a, **kw))
+    with pytest.raises(ValueError, match="run_config"):
+        sel.run_selection(
+            scores_path=scores_path, rules_path=rules_path,
+            archive=archive, cache=cache, out=bad_out, markets=["ETH"],
+        )
+    assert split_called == []
+
+    bad_out2 = tmp_path / "bad_out2"
+    (bad_out2 / "validation" / "ETH" / "2026-11-17").mkdir(parents=True)
+    (bad_out2 / "validation" / "ETH" / "2026-11-17" / "fixed_3.json").write_text("{}\n")
+    with pytest.raises(ValueError, match="run_config"):
+        sel.run_selection(
+            scores_path=scores_path, rules_path=rules_path,
+            archive=archive, cache=cache, out=bad_out2, markets=["ETH"],
+        )
+    assert split_called == []
+
+    # First run with subset --markets ETH and --workers 1 writes run_config.json.
+    report_eth = sel.run_selection(
+        scores_path=scores_path, rules_path=rules_path,
+        archive=archive, cache=cache, out=out, markets=["ETH"], workers=1, mem_budget_gb=4.0,
+    )
+    run_cfg_path = out / "run_config.json"
+    assert run_cfg_path.is_file()
+    run_cfg = json.loads(run_cfg_path.read_text())
+
+    # Check required hashes in run_config.json.
+    import mm_core
+    import perp_bot
+    expected_perp_bot = {f"perp_bot/{p.name}" for p in Path(perp_bot.__file__).resolve().parent.glob("*.py")}
+    expected_mm_core = {f"mm_core/{p.name}" for p in Path(mm_core.__file__).resolve().parent.glob("*.py")}
+    assert expected_perp_bot.issubset(run_cfg["code_sha256"])
+    assert expected_mm_core.issubset(run_cfg["code_sha256"])
+    assert "scripts/select_lighter.py" in run_cfg["code_sha256"]
+    assert "scripts/split_lighter_day.py" in run_cfg["code_sha256"]
+    assert run_cfg["scores_sha256"] == hashlib.sha256(scores_path.read_bytes()).hexdigest()
+    assert run_cfg["rules_sha256"] == hashlib.sha256(rules_path.read_bytes()).hexdigest()
+    assert report_eth["run_config"] == run_cfg
+
+    # Check split manifest source segment sha256s per day in selection.json.
+    for day in ("2026-11-15", "2026-11-16", "2026-11-17"):
+        manifest = json.loads((cache / day / "manifest.json").read_text())
+        expected_segs = [
+            {"name": s["name"], "events_file": s["events_file"], "sha256": s["sha256"]}
+            for s in manifest["segments"]
+        ]
+        assert report_eth["split_manifest_segments"][day] == expected_segs
+
+    # Resuming with different --markets and --workers succeeds (--markets and --workers excluded).
+    report_all = sel.run_selection(
+        scores_path=scores_path, rules_path=rules_path,
+        archive=archive, cache=cache, out=out, markets=["ETH", "AERO"], workers=2, mem_budget_gb=4.0,
+    )
+    assert set(report_all["markets"]) == {"ETH", "AERO"}
+
+    # Changing rules or run_config refuses BEFORE doing any work.
+    cache2 = tmp_path / "cache2"
+    split_called.clear()
+    rules_edited = tmp_path / "rules_edited.json"
+    rules_data = json.loads(rules_path.read_text())
+    rules_data["fetched_at"] = "2026-12-07T00:00:00Z"
+    rules_edited.write_text(json.dumps(rules_data))
+    with pytest.raises(ValueError, match="run_config"):
+        sel.run_selection(
+            scores_path=scores_path, rules_path=rules_edited,
+            archive=archive, cache=cache2, out=out, markets=["ETH"],
+        )
+    assert split_called == []
+
+    # Simulated code mismatch in run_config.json refuses before any work.
+    saved_cfg = run_cfg_path.read_text()
+    tampered = json.loads(saved_cfg)
+    tampered["code_sha256"]["scripts/select_lighter.py"] = "0" * 64
+    run_cfg_path.write_text(json.dumps(tampered))
+    with pytest.raises(ValueError, match="run_config"):
+        sel.run_selection(
+            scores_path=scores_path, rules_path=rules_path,
+            archive=archive, cache=cache2, out=out, markets=["ETH"],
+        )
+    assert split_called == []
+
+    # Mid-run tampering detected before writing selection.json.
+    run_cfg_path.write_text(saved_cfg)
+    sel_out = out / "selection.json"
+    sel_out.unlink()
+    orig_pool = sel.pool_and_pick
+
+    def tamper_mid_run(*args, **kwargs):
+        run_cfg_path.write_text(json.dumps(tampered))
+        return orig_pool(*args, **kwargs)
+
+    monkeypatch.setattr(sel, "pool_and_pick", tamper_mid_run)
+    with pytest.raises(ValueError, match="run_config"):
+        sel.run_selection(
+            scores_path=scores_path, rules_path=rules_path,
+            archive=archive, cache=cache, out=out, markets=["ETH"],
+        )
+    assert not sel_out.exists()
+
