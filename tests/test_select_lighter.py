@@ -825,6 +825,7 @@ def test_validate_worker_propagates_infrastructure_errors_and_missing_empty_fund
     monkeypatch.setattr(sel, "load_lob_capture", load_lob_capture)
 
     # MemoryError / OSError during replay_candidate propagate, no artifact written.
+    from perp_bot.lob_calibration import replay_candidate as real_replay_candidate
     for exc_cls in (MemoryError, OSError):
         async def infra_boom(*a, _e=exc_cls, **kw):
             raise _e("replay infra")
@@ -832,6 +833,7 @@ def test_validate_worker_propagates_infrastructure_errors_and_missing_empty_fund
         with pytest.raises(exc_cls):
             sel._validate_worker(job)
         assert not art_path.exists()
+    monkeypatch.setattr(sel, "replay_candidate", real_replay_candidate)
 
     # End-to-end: missing funding fails worker (exit nonzero, no artifact), restoring funding allows resume to succeed.
     fund_path.unlink()

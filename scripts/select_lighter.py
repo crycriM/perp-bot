@@ -26,6 +26,7 @@ import mm_core
 from mm_core.regime import GateConfig
 from mm_core.risk_policy import RiskConfig
 
+import perp_bot
 import split_lighter_day
 from perp_bot.calibration import capture_quality, estimate_parameters, source_fingerprint
 from perp_bot.hl_lob import load_lob_capture
@@ -458,10 +459,11 @@ def _estimate_worker(job: dict[str, Any]) -> dict[str, Any]:
     cache_path = Path(job["capture_path"])
     artifact_path = Path(job["artifact_path"])
 
+    if not cache_path.is_file():
+        raise FileNotFoundError(f"split capture missing: {cache_path}")
+    data = load_lob_capture(cache_path, market)
+
     try:
-        if not cache_path.is_file():
-            raise FileNotFoundError(f"split capture missing: {cache_path}")
-        data = load_lob_capture(cache_path, market)
         quality = capture_quality(data)
         estimate = estimate_parameters(data)
         median_mid = float(statistics.median(book.mid for book in data.books))
@@ -476,6 +478,8 @@ def _estimate_worker(job: dict[str, Any]) -> dict[str, Any]:
             "median_mid": median_mid,
             "quality": quality,
         }
+    except (MemoryError, OSError):
+        raise
     except Exception as exc:
         payload = {
             "market": market,
@@ -490,9 +494,12 @@ def _estimate_worker(job: dict[str, Any]) -> dict[str, Any]:
 
 def _load_funding(funding_path: Path) -> list[dict[str, float]]:
     if not funding_path.is_file():
-        return []
+        raise FileNotFoundError(f"funding file missing: {funding_path}")
     with funding_path.open("r", newline="", encoding="utf-8") as stream:
-        return [dict(ts=float(r["ts"]), rate=float(r["rate"])) for r in csv.DictReader(stream)]
+        rows = [dict(ts=float(r["ts"]), rate=float(r["rate"])) for r in csv.DictReader(stream)]
+    if not rows:
+        raise ValueError(f"funding file has no rows: {funding_path}")
+    return rows
 
 
 def _validate_worker(job: dict[str, Any]) -> dict[str, Any]:
@@ -504,32 +511,14 @@ def _validate_worker(job: dict[str, Any]) -> dict[str, Any]:
     common = job["common"]
     candidates = job["candidates"]
 
+    if not cache_path.is_file():
+        raise FileNotFoundError(f"split capture missing: {cache_path}")
+    data = load_lob_capture(cache_path, market)
+    funding = _load_funding(funding_path)
+
     n_ok = 0
     n_err = 0
     risk = RiskConfig(gate=GateConfig(regime_stop=False), toxic_markout_bps=-1)
-
-    try:
-        if not cache_path.is_file():
-            raise FileNotFoundError(f"split capture missing: {cache_path}")
-        data = load_lob_capture(cache_path, market)
-        if not data.books:
-            raise ValueError(f"no L2 books available for {market} on {day}")
-        funding = _load_funding(funding_path)
-    except Exception as exc:
-        err_msg = f"{type(exc).__name__}: {exc}"
-        for item in candidates:
-            art_path = Path(item["artifact_path"])
-            if art_path.is_file():
-                continue
-            _atomic_write_json(art_path, {
-                "market": market,
-                "day": day,
-                "candidate_id": item["id"],
-                "status": "error",
-                "error": err_msg,
-            })
-            n_err += 1
-        return {"market": market, "day": day, "n_ok": n_ok, "n_err": n_err}
 
     async def _run_all() -> None:
         nonlocal n_ok, n_err
@@ -556,6 +545,8 @@ def _validate_worker(job: dict[str, Any]) -> dict[str, Any]:
                     "metrics": metrics,
                 }
                 n_ok += 1
+            except (MemoryError, OSError):
+                raise
             except Exception as exc:
                 payload = {
                     "market": market,
@@ -649,6 +640,80 @@ def _validate_inputs(
     return requested
 
 
+def build_run_config(
+    *,
+    scores_bytes: bytes,
+    rules_bytes: bytes,
+    perp_bot_root: Path,
+    mm_core_root: Path,
+) -> dict[str, Any]:
+    """Hash all code and scores/rules inputs for resume-guard verification."""
+    perp_bot_pkg = Path(perp_bot.__file__).resolve().parent
+    mm_core_pkg = Path(mm_core.__file__).resolve().parent
+    code_hashes: dict[str, str] = {}
+    for p in sorted(perp_bot_pkg.glob("*.py")):
+        code_hashes[f"perp_bot/{p.name}"] = hashlib.sha256(p.read_bytes()).hexdigest()
+    for p in sorted(mm_core_pkg.glob("*.py")):
+        code_hashes[f"mm_core/{p.name}"] = hashlib.sha256(p.read_bytes()).hexdigest()
+    for script_rel in ("scripts/select_lighter.py", "scripts/split_lighter_day.py"):
+        code_hashes[script_rel] = hashlib.sha256((perp_bot_root / script_rel).read_bytes()).hexdigest()
+    return {
+        "code_sha256": code_hashes,
+        "scores_sha256": hashlib.sha256(scores_bytes).hexdigest(),
+        "rules_sha256": hashlib.sha256(rules_bytes).hexdigest(),
+    }
+
+
+def _has_existing_artifacts(out: Path) -> bool:
+    for sub in ("estimates", "validation"):
+        sub_dir = out / sub
+        if sub_dir.is_dir() and any(sub_dir.rglob("*")):
+            return True
+    return False
+
+
+def _check_or_init_run_config(out: Path, expected: dict[str, Any]) -> None:
+    cfg_path = out / "run_config.json"
+    if cfg_path.is_file():
+        try:
+            existing = _read_json(cfg_path)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"unreadable run_config.json in {out}: {exc}") from exc
+        if existing != expected:
+            raise ValueError(f"run_config.json mismatch in {out}; refusing to resume")
+        return
+    if _has_existing_artifacts(out):
+        raise ValueError(f"existing estimates/validation artifacts in {out} without run_config.json")
+    out.mkdir(parents=True, exist_ok=True)
+    _atomic_write_json(cfg_path, expected)
+
+
+def _verify_run_config_before_selection(
+    out: Path,
+    expected: dict[str, Any],
+    *,
+    scores_path: Path,
+    rules_path: Path,
+    perp_bot_root: Path,
+    mm_core_root: Path,
+) -> dict[str, Any]:
+    cfg_path = out / "run_config.json"
+    if not cfg_path.is_file():
+        raise ValueError(f"run_config.json missing in {out}")
+    existing = _read_json(cfg_path)
+    if existing != expected:
+        raise ValueError(f"run_config.json changed during run in {out}")
+    current = build_run_config(
+        scores_bytes=scores_path.read_bytes(),
+        rules_bytes=rules_path.read_bytes(),
+        perp_bot_root=perp_bot_root,
+        mm_core_root=mm_core_root,
+    )
+    if current != expected:
+        raise ValueError("code or inputs changed during run (run_config mismatch)")
+    return current
+
+
 def run_selection(
     *,
     scores_path: Path,
@@ -660,16 +725,25 @@ def run_selection(
     mem_budget_gb: float = 58.0,
     markets: list[str] | None = None,
 ) -> dict[str, Any]:
+    perp_bot_root = Path(__file__).resolve().parents[1]
+    mm_core_root = Path(mm_core.__file__).resolve().parents[2]
     scores_bytes = scores_path.read_bytes()
     rules_bytes = rules_path.read_bytes()
     scores = json.loads(scores_bytes.decode("utf-8"))
     rules = json.loads(rules_bytes.decode("utf-8"))
 
     selected_markets = _validate_inputs(scores, rules, markets)
+    expected_run_config = build_run_config(
+        scores_bytes=scores_bytes,
+        rules_bytes=rules_bytes,
+        perp_bot_root=perp_bot_root,
+        mm_core_root=mm_core_root,
+    )
+    _check_or_init_run_config(out, expected_run_config)
+
     scores_markets = scores["markets"]
     rules_markets = rules["markets"]
 
-    out.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
 
     # Stage 1: split each needed day once (skip if day dir has manifest.json).
@@ -912,8 +986,25 @@ def run_selection(
             "selected": picked["selected"],
         }
 
-    perp_bot_root = Path(__file__).resolve().parents[1]
-    mm_core_root = Path(mm_core.__file__).resolve().parents[2]
+    verified_run_config = _verify_run_config_before_selection(
+        out,
+        expected_run_config,
+        scores_path=scores_path,
+        rules_path=rules_path,
+        perp_bot_root=perp_bot_root,
+        mm_core_root=mm_core_root,
+    )
+    split_manifest_segments = {
+        day: [
+            {
+                "name": seg["name"],
+                "events_file": seg.get("events_file"),
+                "sha256": seg["sha256"],
+            }
+            for seg in manifests[day].get("segments", [])
+        ]
+        for day in needed_days
+    }
     report = {
         "schema_version": 1,
         "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -923,6 +1014,8 @@ def run_selection(
             "mm_core": _git_head(mm_core_root),
         },
         "source_fingerprint": _source_fingerprint_safe(perp_bot_root, mm_core_root),
+        "run_config": verified_run_config,
+        "split_manifest_segments": split_manifest_segments,
         "inputs": {
             "scores_path": str(scores_path.resolve()),
             "scores_sha256": hashlib.sha256(scores_bytes).hexdigest(),
