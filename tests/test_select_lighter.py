@@ -56,8 +56,8 @@ def _synthetic_coin_events(coin: str, day: str, mid_base: float, *, n_books: int
     tid = 1
     for i in range(n_books):
         ts_ms = base_ms + i * 500
-        # Slight oscillation (~1.5 bps) gives positive sigma and realistic fills.
-        offset = 0.00015 * mid_base if i % 2 == 0 else -0.00015 * mid_base
+        # Slight oscillation (~0.5 bps) gives positive sigma and realistic fills without collapsing 6/8/12.
+        offset = 0.00005 * mid_base if i % 2 == 0 else -0.00005 * mid_base
         mid = mid_base + offset
         bid = mid * (1.0 - 0.0001)
         ask = mid * (1.0 + 0.0001)

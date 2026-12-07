@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from mm_core.inventory import Caps
 
 from perp_bot.backtest import (
@@ -14,6 +16,77 @@ from perp_bot.backtest import (
 )
 from perp_bot.config import PerpPairConfig
 from perp_bot.hl_lob import LobReplayData
+
+# Fixed quote distance from mid, bps per side (Lighter research protocol v1, 2026-11-19).
+# Quotes sit no closer than maker fee + min edge, so points under that floor collapse.
+FIXED_GRID_BPS = (3, 4, 6, 8, 12)
+GLFT_GAMMAS = (0.005, 0.02, 0.1, 0.5)
+GLFT_ARRIVAL_FACTORS = (0.1, 0.25, 1)
+
+
+def compute_min_edge_bps(
+    *,
+    sigma_bps_sqrt_s: float,
+    decision_interval_s: float,
+    cancel_latency_s: float,
+    receipt_lag_p95_s: float | None,
+    base_min_edge_bps: float = 3.0,
+) -> float:
+    """Return min_edge_bps = max(base_min_edge_bps, latency_edge + 2)."""
+    # Conservative latency allowance, not an assertion of Gaussian tails.
+    latency_edge = 1.64 * sigma_bps_sqrt_s * math.sqrt(
+        decision_interval_s + cancel_latency_s + (receipt_lag_p95_s or 0)
+    )
+    return max(base_min_edge_bps, latency_edge + 2)
+
+
+def build_candidates(
+    *,
+    kappa_per_bps: float,
+    arrival_rate_per_s: float,
+    sigma_bps_sqrt_s: float,
+    maker_fee_bps: float,
+    min_edge_bps: float,
+) -> tuple[list[dict], list[int], float]:
+    """Build fixed-grid (with floor collapse) + 12 GLFT candidate specs.
+
+    Returns (specs, skipped_grid_points, floor) where each spec contains
+    {"id": str, "parameters": dict, "effective_half_spread_bps": float | None}.
+    """
+    floor = maker_fee_bps + min_edge_bps
+    specs: list[dict] = []
+    skipped_grid_points: list[int] = []
+    seen_effective: set[float] = set()
+    for half in FIXED_GRID_BPS:
+        effective = max(half, floor)
+        if effective in seen_effective:  # same executable quote as a closer grid point
+            skipped_grid_points.append(half)
+            continue
+        seen_effective.add(effective)
+        specs.append({
+            "id": f"fixed_{half}",
+            "parameters": {
+                "pricing_model": "fixed",
+                "gamma": 0.02,
+                "kappa": kappa_per_bps,
+                "fixed_half_spread_bps": half,
+            },
+            "effective_half_spread_bps": effective,
+        })
+    for gamma in GLFT_GAMMAS:
+        for factor in GLFT_ARRIVAL_FACTORS:
+            specs.append({
+                "id": f"glft_g{gamma}_f{factor}",
+                "parameters": {
+                    "pricing_model": "glft",
+                    "gamma": gamma,
+                    "kappa": kappa_per_bps,
+                    "arrival_rate_per_s": arrival_rate_per_s * factor,
+                    "sigma_bps_sqrt_s": sigma_bps_sqrt_s,
+                },
+                "effective_half_spread_bps": None,
+            })
+    return specs, skipped_grid_points, floor
 
 
 def _slice_passes(metrics: dict, min_fills: int,

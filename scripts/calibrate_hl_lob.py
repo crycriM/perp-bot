@@ -20,16 +20,18 @@ from mm_core.regime import GateConfig
 from mm_core.risk_policy import RiskConfig
 from perp_bot.calibration import capture_quality, choose_candidate, estimate_parameters, source_fingerprint
 from perp_bot.hl_lob import load_lob_capture, split_lob_replay
-from perp_bot.lob_calibration import _slice_passes, replay_candidate
+from perp_bot.lob_calibration import (
+    FIXED_GRID_BPS,
+    _slice_passes,
+    build_candidates,
+    compute_min_edge_bps,
+    replay_candidate,
+)
 
 # Screen approval must agree with the stop the prepared live bundle enforces
 # (hb-enhanced-opms prepare_calibrated_soak sets MAX_DRAWDOWN_PCT=1.0), or a
 # candidate could pass screening yet be force-stopped on day one.
 LIVE_DD_STOP_FRACTION = 0.01
-
-# Fixed quote distance from mid, bps per side (Lighter research protocol v1, 2026-11-19).
-# Quotes sit no closer than maker fee + min edge, so points under that floor collapse.
-FIXED_GRID_BPS = (3, 4, 6, 8, 12)
 
 
 def events_path(capture_dir):
@@ -63,13 +65,17 @@ async def calibrate_coin(args, coin):
     except ValueError as exc:
         return result | {"error": str(exc)}
     result["estimates"] = estimate
-    # Conservative latency allowance, not an assertion of Gaussian tails.
-    latency_edge = 1.64 * estimate["sigma_bps_sqrt_s"] * math.sqrt(
-        args.decision_interval_s + args.cancel_latency_s + (quality["receipt_lag_p95_s"] or 0))
+    min_edge_bps = compute_min_edge_bps(
+        sigma_bps_sqrt_s=estimate["sigma_bps_sqrt_s"],
+        decision_interval_s=args.decision_interval_s,
+        cancel_latency_s=args.cancel_latency_s,
+        receipt_lag_p95_s=quality["receipt_lag_p95_s"],
+        base_min_edge_bps=args.min_edge_bps,
+    )
     common_policy = dict(exchange=args.venue, target_inventory=0, leverage=3,
         size_step=float(rules["size_step"]), max_market_data_age_s=2,
         min_quote_notional=float(rules["min_notional"]), maker_fee_bps=args.maker_fee_bps,
-        taker_fee_bps=args.taker_fee_bps, min_edge_bps=max(args.min_edge_bps, latency_edge + 2),
+        taker_fee_bps=args.taker_fee_bps, min_edge_bps=min_edge_bps,
         quote_reprice_bps=2, quote_post_only_buffer_bps=1,
         cancel_latency_s=args.cancel_latency_s, place_latency_s=args.place_latency_s,
         close_slippage_bps=args.close_slippage_bps)
@@ -80,19 +86,13 @@ async def calibrate_coin(args, coin):
         price_tick=float(rules["price_tick"]), start_equity=args.start_equity,
         tick_s=.25, decision_interval_s=args.decision_interval_s,
         quote_refresh_s=5, max_position_multiple=5, funding=funding)
-    floor = common_policy["maker_fee_bps"] + common_policy["min_edge_bps"]
-    candidates, skipped_grid_points, seen_effective = [], [], set()
-    for half in FIXED_GRID_BPS:
-        if max(half, floor) in seen_effective:  # same executable quote as a closer grid point
-            skipped_grid_points.append(half)
-            continue
-        seen_effective.add(max(half, floor))
-        candidates.append(dict(pricing_model="fixed", gamma=.02, kappa=estimate["kappa_per_bps"],
-                               fixed_half_spread_bps=half))
-    candidates += [dict(pricing_model="glft", gamma=gamma, kappa=estimate["kappa_per_bps"],
-        arrival_rate_per_s=estimate["arrival_rate_per_s"] * factor,
-        sigma_bps_sqrt_s=estimate["sigma_bps_sqrt_s"])
-        for gamma in (.005, .02, .1, .5) for factor in (.1, .25, 1)]
+    specs, skipped_grid_points, _ = build_candidates(
+        kappa_per_bps=estimate["kappa_per_bps"],
+        arrival_rate_per_s=estimate["arrival_rate_per_s"],
+        sigma_bps_sqrt_s=estimate["sigma_bps_sqrt_s"],
+        maker_fee_bps=common_policy["maker_fee_bps"],
+        min_edge_bps=common_policy["min_edge_bps"],
+    )
     async def replay(slice_, params, stress=False):
         policy = common_policy | {k: v for k, v in params.items() if k not in {"gamma", "kappa"}}
         if stress:
@@ -102,9 +102,9 @@ async def calibrate_coin(args, coin):
         return await replay_candidate(slice_, gamma=params["gamma"], kappa=params["kappa"],
                                       policy=policy | {"risk": risk}, **common)
     rows = []
-    for params in candidates:
-        effective = max(params["fixed_half_spread_bps"], floor) if params["pricing_model"] == "fixed" else None
-        rows.append(dict(parameters=params, effective_half_spread_bps=effective,
+    for spec in specs:
+        params = spec["parameters"]
+        rows.append(dict(parameters=params, effective_half_spread_bps=spec["effective_half_spread_bps"],
                          validation=await replay(validation, params)))
     eligible = [r for r in rows
                 if _slice_passes(r["validation"], args.min_fills, LIVE_DD_STOP_FRACTION)]
