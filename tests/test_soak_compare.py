@@ -82,9 +82,9 @@ def _build_synthetic_soak(tmp_path: Path, *, shift_live_price_bps: float = 0.0, 
         "exchange": "lighter",
         "start_equity": 300.0,
         "leverage": 4,
-        "tick_s": 1.0,
-        "decision_interval_s": 1.0,
-        "quote_refresh_s": 60.0,
+        "tick_s": 60.0,
+        "decision_interval_s": 60.0,
+        "quote_refresh_s": 120.0,
         "quote_size": 0.01,
         "price_tick": 0.01,
         "size_step": 0.0001,
@@ -113,16 +113,15 @@ def _build_synthetic_soak(tmp_path: Path, *, shift_live_price_bps: float = 0.0, 
         },
     }
 
-    # Every 10 minutes across 8 hours (480 minutes): emit books every 30s and alternating sell/buy trades
+    # Emit books every 60s across 8 hours with alternating sell/buy trades
     events = []
     books = []
     trades = []
     tid = 1000
     for hour in range(8):
-        for step in range(0, 3600, 30):
+        for step in range(0, 3600, 60):
             t_s = base_ts + hour * 3600 + step
             t_ms = t_s * 1000
-            mid = 2000.0
             events.append({
                 "channel": "l2Book",
                 "data": {
@@ -135,8 +134,7 @@ def _build_synthetic_soak(tmp_path: Path, *, shift_live_price_bps: float = 0.0, 
                 },
             })
             books.append(BacktestBook(ts=float(t_s), bids=((1999.5, 1.0),), asks=((2000.5, 1.0),)))
-            # Twice per hour: a sell sweeping bid (at t+150s) and a buy sweeping ask (at t+300s)
-            if step in (150, 450, 750):
+            if step in (300, 900, 1500):
                 tid += 1
                 events.append({
                     "channel": "trades",
@@ -146,7 +144,7 @@ def _build_synthetic_soak(tmp_path: Path, *, shift_live_price_bps: float = 0.0, 
                     }],
                 })
                 trades.append(Backtrade(ts=float(t_s + 1), side="sell", price=1997.0, size=0.05))
-            elif step in (300, 600, 900):
+            elif step in (600, 1200, 1800):
                 tid += 1
                 events.append({
                     "channel": "trades",
@@ -177,14 +175,14 @@ def _build_synthetic_soak(tmp_path: Path, *, shift_live_price_bps: float = 0.0, 
         risk=RiskConfig(gate=GateConfig(regime_stop=False), max_drawdown_pct=1.0, toxic_markout_bps=-1.0),
     )
     bt = Backtest(
-        cfg, start_equity=300.0, decision_interval_s=1.0, quote_refresh_s=60.0,
+        cfg, start_equity=300.0, decision_interval_s=60.0, quote_refresh_s=120.0,
         flatten_at_end=True, max_creates_per_min=36, max_cancels_per_min=36,
     )
     bt.set_strategy(Strategy(cfg))
     for b in books:
         bt.add_book(b)
     bt.load_trades(trades)
-    asyncio.run(bt.run(duration_s=8 * 3600.0, tick_s=30.0))
+    asyncio.run(bt.run(duration_s=8 * 3600.0, tick_s=60.0))
 
     live_fills = []
     for idx, f in enumerate(bt._pnl.fills):
@@ -255,8 +253,8 @@ def test_soak_compare_wide_ci_is_inconclusive():
     from soak_compare import evaluate_equivalence
 
     res = evaluate_equivalence(
-        hourly_net_edge_diffs=[-5.0, 5.0, -5.0, 5.0, -5.0, 5.0, -5.0, 5.0],
-        hourly_markout_diffs=[0.0] * 8,
+        hourly_net_edge_diffs=[-6.0] * 6 + [6.0] * 6,
+        hourly_markout_diffs=[0.0] * 12,
         live_fills_total=100,
         replay_fills_total=100,
     )

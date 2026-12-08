@@ -1,0 +1,786 @@
+#!/usr/bin/env python
+"""WP-A5: Compare a live Lighter soak run against an exact sanitized replay."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import bisect
+import csv
+import gzip
+import json
+import math
+import random
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+from mm_core.contracts import MarketSnapshot
+from mm_core.inventory import Caps
+from mm_core.pnl import Fill, PnLLedger
+from mm_core.regime import GateConfig
+from mm_core.risk_policy import RiskConfig
+
+from perp_bot.backtest import Backtest, BacktestBook, Backtrade, Strategy
+from perp_bot.config import PerpPairConfig
+from perp_bot.hl_lob import LobReplayData
+
+EQUIVALENCE_BAND_BPS = 1.0
+FILL_RATIO_BOUNDS = (0.8, 1.25)
+DEFAULT_BOOTSTRAP_BLOCK_HOURS = 6
+DEFAULT_BOOTSTRAP_SAMPLES = 2000
+MATCH_WINDOW_S = 2.0
+
+
+@dataclass(frozen=True)
+class SanitizedTape:
+    replay: LobReplayData
+    liquidation_trade_ids: set[Any]
+    removed_own_trades: int
+    adjusted_book_snapshots: int
+
+
+@dataclass(frozen=True)
+class RestingInterval:
+    start_ts: float
+    end_ts: float
+    side: str
+    price: float
+    size: float
+    client_order_index: str | None = None
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def _normalize_book_side(side: str) -> str:
+    s = side.lower()
+    if s in {"bid", "buy", "b"}:
+        return "bid"
+    if s in {"ask", "sell", "a"}:
+        return "ask"
+    raise ValueError(f"unknown side {side!r}")
+
+
+def _normalize_fill_side(side: str) -> str:
+    s = side.lower()
+    if s in {"bid", "buy", "b"}:
+        return "buy"
+    if s in {"ask", "sell", "a"}:
+        return "sell"
+    raise ValueError(f"unknown side {side!r}")
+
+
+def _build_resting_intervals(
+    lifecycle: Sequence[dict[str, Any]],
+    fills: Sequence[dict[str, Any]],
+) -> list[RestingInterval]:
+    """Build [resting_confirmed, cancel_confirmed] intervals for each order."""
+    active: dict[str, dict[str, Any]] = {}
+    intervals: list[RestingInterval] = []
+    filled_by_cid: dict[str, list[tuple[float, float]]] = {}
+    for f in fills:
+        cid = f.get("client_order_index")
+        if cid is not None:
+            filled_by_cid.setdefault(str(cid), []).append(
+                (float(f["ts_ms"]) / 1000.0, float(f["size"]))
+            )
+
+    for ev in sorted(lifecycle, key=lambda r: float(r.get("ts_ms", 0))):
+        kind = ev.get("event")
+        ts_s = float(ev["ts_ms"]) / 1000.0
+        cid = ev.get("client_order_index")
+        cid_key = str(cid) if cid is not None else None
+        if kind == "resting_confirmed" and cid_key is not None:
+            active[cid_key] = {
+                "start_ts": ts_s,
+                "side": _normalize_book_side(str(ev["side"])),
+                "price": float(ev["price"]),
+                "size": float(ev["size"]),
+            }
+        elif kind == "cancel_confirmed" and cid_key is not None and cid_key in active:
+            rec = active.pop(cid_key)
+            intervals.append(
+                RestingInterval(
+                    start_ts=rec["start_ts"],
+                    end_ts=ts_s,
+                    side=rec["side"],
+                    price=rec["price"],
+                    size=rec["size"],
+                    client_order_index=cid_key,
+                )
+            )
+    for cid_key, rec in active.items():
+        # If never cancel-confirmed, end at full fill time if filled completely, else inf.
+        end_ts = float("inf")
+        cum = 0.0
+        for fill_ts, fill_sz in sorted(filled_by_cid.get(cid_key, [])):
+            if fill_ts >= rec["start_ts"]:
+                cum += fill_sz
+                if cum + 1e-12 >= rec["size"]:
+                    end_ts = fill_ts
+                    break
+        intervals.append(
+            RestingInterval(
+                start_ts=rec["start_ts"],
+                end_ts=end_ts,
+                side=rec["side"],
+                price=rec["price"],
+                size=rec["size"],
+                client_order_index=cid_key,
+            )
+        )
+    return intervals
+
+
+def _subtract_resting_from_levels(
+    levels: tuple[tuple[float, float], ...],
+    subtractions: dict[float, float],
+    *,
+    tol_scale: float = 1e-9,
+) -> tuple[tuple[float, float], ...]:
+    if not subtractions:
+        return levels
+    out: list[tuple[float, float]] = []
+    for px, sz in levels:
+        rem = sz
+        for sub_px, sub_sz in subtractions.items():
+            tol = max(abs(sub_px) * tol_scale, tol_scale)
+            if abs(px - sub_px) <= tol:
+                rem -= sub_sz
+        if rem > 1e-12:
+            out.append((px, rem))
+    return tuple(out)
+
+
+def load_and_sanitize_tape(
+    tape_dir: Path,
+    coin: str,
+    *,
+    fills: Sequence[dict[str, Any]],
+    lifecycle: Sequence[dict[str, Any]],
+) -> SanitizedTape:
+    """Load capture tape, drop our own trade_ids, and subtract our resting sizes."""
+    coin = coin.upper()
+    files = sorted(
+        p for p in tape_dir.rglob("events.jsonl*")
+        if p.is_file() and (p.name == "events.jsonl" or p.name == "events.jsonl.gz")
+    )
+    if not files:
+        raise FileNotFoundError(f"no events.jsonl* files found in {tape_dir}")
+
+    own_trade_ids = {
+        str(f["trade_id"]) for f in fills if f.get("trade_id") is not None
+    }
+    intervals = _build_resting_intervals(lifecycle, fills)
+
+    books: list[BacktestBook] = []
+    trades_by_id: dict[Any, Backtrade] = {}
+    liquidation_trade_ids: set[Any] = set()
+    removed_own_trades = 0
+    adjusted_snapshots = 0
+
+    for path in files:
+        opener = gzip.open if path.suffix == ".gz" else Path.open
+        with opener(path, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                channel = record.get("channel")
+                data = record.get("data")
+                if channel == "l2Book" and isinstance(data, dict) and data.get("coin") == coin:
+                    levels = data.get("levels", [])
+                    if len(levels) != 2 or not levels[0] or not levels[1]:
+                        continue
+                    exchange_ts = float(data["time"]) / 1000.0
+                    received = record.get("received_at_ms")
+                    book_ts = max(exchange_ts, float(received) / 1000.0) if received else exchange_ts
+                    bids = tuple((float(lv["px"]), float(lv["sz"])) for lv in levels[0])
+                    asks = tuple((float(lv["px"]), float(lv["sz"])) for lv in levels[1])
+                    if (
+                        any(not math.isfinite(p) or not math.isfinite(s) or p <= 0 or s <= 0 for p, s in bids + asks)
+                        or bids[0][0] >= asks[0][0]
+                        or list(bids) != sorted(bids, reverse=True)
+                        or list(asks) != sorted(asks)
+                    ):
+                        raise ValueError(f"invalid/crossed/unsorted book for {coin}")
+
+                    bid_subs: dict[float, float] = {}
+                    ask_subs: dict[float, float] = {}
+                    for iv in intervals:
+                        if iv.start_ts <= book_ts <= iv.end_ts:
+                            target = bid_subs if iv.side == "bid" else ask_subs
+                            target[iv.price] = target.get(iv.price, 0.0) + iv.size
+                    if bid_subs or ask_subs:
+                        new_bids = _subtract_resting_from_levels(bids, bid_subs)
+                        new_asks = _subtract_resting_from_levels(asks, ask_subs)
+                        if new_bids != bids or new_asks != asks:
+                            adjusted_snapshots += 1
+                        bids, asks = new_bids, new_asks
+                    if not bids or not asks:
+                        continue
+                    books.append(
+                        BacktestBook(
+                            ts=book_ts,
+                            bids=bids,
+                            asks=asks,
+                            exchange_ts=exchange_ts if received else None,
+                        )
+                    )
+                elif channel == "trades" and isinstance(data, list):
+                    for row in data:
+                        if row.get("coin") != coin or row.get("side") not in {"A", "B"}:
+                            continue
+                        price = float(row["px"])
+                        size = float(row["sz"])
+                        if not (math.isfinite(price) and math.isfinite(size)) or price <= 0 or size <= 0:
+                            continue
+                        key = row.get("tid", row.get("trade_id"))
+                        if key is not None and str(key) in own_trade_ids:
+                            removed_own_trades += 1
+                            continue
+                        if row.get("liquidation") is True and key is not None:
+                            liquidation_trade_ids.add(key)
+                        trade = Backtrade(
+                            ts=float(row["time"]) / 1000.0,
+                            side="buy" if row["side"] == "B" else "sell",
+                            price=price,
+                            size=size,
+                        )
+                        trades_by_id[
+                            key if key is not None else (trade.ts, trade.side, trade.price, trade.size)
+                        ] = trade
+
+    books.sort(key=lambda b: b.ts)
+    if not books:
+        return SanitizedTape(
+            replay=LobReplayData((), (), ()),
+            liquidation_trade_ids=liquidation_trade_ids,
+            removed_own_trades=removed_own_trades,
+            adjusted_book_snapshots=adjusted_snapshots,
+        )
+    start, end = books[0].ts, books[-1].ts
+    trades = tuple(
+        sorted(
+            (t for t in trades_by_id.values() if start <= t.ts <= end),
+            key=lambda t: t.ts,
+        )
+    )
+    snapshots = tuple(
+        MarketSnapshot(venue="hyperliquid", coin=coin, ts=b.ts, mid=b.mid)
+        for b in books
+    )
+    return SanitizedTape(
+        replay=LobReplayData(snapshots, tuple(books), trades),
+        liquidation_trade_ids=liquidation_trade_ids,
+        removed_own_trades=removed_own_trades,
+        adjusted_book_snapshots=adjusted_snapshots,
+    )
+
+
+def _run_harness_replay(
+    replay_data: LobReplayData,
+    cfg_dict: dict[str, Any],
+    funding: Sequence[dict[str, float]] = (),
+) -> tuple[dict[str, Any], list[Fill]]:
+    coin = str(cfg_dict["coin"]).upper()
+    quote_size = float(cfg_dict["quote_size"])
+    max_mult = float(cfg_dict.get("max_position_multiple", 5.0))
+    max_pos = quote_size * max_mult
+    policy = dict(cfg_dict.get("policy") or {})
+    risk_dict = dict(cfg_dict.get("risk") or {})
+    risk = RiskConfig(
+        max_drawdown_pct=1.0,
+        gap_bps=float(risk_dict.get("gap_bps", 100.0)),
+        gap_window_s=float(risk_dict.get("gap_window_s", 10.0)),
+        toxic_markout_bps=(
+            float(risk_dict["toxic_markout_bps"])
+            if risk_dict.get("toxic_markout_bps") is not None
+            else None
+        ),
+        margin_health_soft=float(risk_dict.get("margin_health_soft", 0.20)),
+        margin_health_hard=float(risk_dict.get("margin_health_hard", 0.10)),
+        gate=GateConfig(regime_stop=bool(risk_dict.get("regime_stop", False))),
+    )
+    config = PerpPairConfig(
+        coin=coin,
+        exchange=str(cfg_dict.get("exchange", "lighter")),
+        leverage=int(cfg_dict.get("leverage", 4)),
+        quote_size=quote_size,
+        price_tick=float(cfg_dict["price_tick"]) if cfg_dict.get("price_tick") is not None else None,
+        size_step=float(cfg_dict["size_step"]) if cfg_dict.get("size_step") is not None else None,
+        min_quote_notional=float(cfg_dict.get("min_quote_notional", 0.0)),
+        place_latency_s=float(cfg_dict.get("place_latency_s", 0.0)),
+        cancel_latency_s=float(cfg_dict.get("cancel_latency_s", 0.0)),
+        caps=Caps(max_position=max_pos, critical_position=max_pos * 2.0),
+        risk=risk,
+        **policy,
+    )
+    tick_s = float(cfg_dict.get("tick_s", 0.25))
+    bt = Backtest(
+        config,
+        start_equity=float(cfg_dict.get("start_equity", 300.0)),
+        decision_interval_s=float(cfg_dict.get("decision_interval_s", 1.0)),
+        quote_refresh_s=float(cfg_dict.get("quote_refresh_s", 5.0)),
+        flatten_at_end=True,
+        max_creates_per_min=cfg_dict.get("max_creates_per_min"),
+        max_cancels_per_min=cfg_dict.get("max_cancels_per_min"),
+    )
+    bt.set_strategy(Strategy(config))
+    for book in replay_data.books:
+        bt.add_book(book)
+    bt.load_trades([Backtrade(t.ts, t.side, t.price, t.size) for t in replay_data.trades])
+    t0, t1 = replay_data.books[0].ts, replay_data.books[-1].ts
+    bt.load_funding([f for f in funding if t0 <= f["ts"] <= t1])
+    asyncio.run(bt.run(duration_s=t1 - t0 + tick_s, tick_s=tick_s))
+    maker_fills = [f for f in bt._pnl.fills if f.label == "maker"]
+    return bt.metrics(), maker_fills
+
+
+def _resolve_30s_markout_bps(
+    fills: Sequence[Fill],
+    book_times: Sequence[float],
+    book_mids: Sequence[float],
+) -> list[tuple[int, float]]:
+    out: list[tuple[int, float]] = []
+    for f in fills:
+        idx = bisect.bisect_left(book_times, f.ts + 30.0)
+        if idx >= len(book_times):
+            continue
+        mid_later = book_mids[idx]
+        sign = 1.0 if f.side == "buy" else -1.0
+        bps = sign * (mid_later - f.price) / f.price * 1e4
+        out.append((int(f.ts // 3600), bps))
+    return out
+
+
+def _hourly_series(
+    fills: Sequence[Fill],
+    books: Sequence[BacktestBook],
+    funding: Sequence[dict[str, float]],
+    *,
+    venue: str,
+    coin: str,
+    hours: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    book_times = [b.ts for b in books]
+    book_mids = [b.mid for b in books]
+    markouts = _resolve_30s_markout_bps(fills, book_times, book_mids)
+    markouts_by_hr: dict[int, list[float]] = {}
+    for hr, bps in markouts:
+        markouts_by_hr.setdefault(hr, []).append(bps)
+
+    fills_by_hr: dict[int, list[Fill]] = {}
+    for f in fills:
+        fills_by_hr.setdefault(int(f.ts // 3600), []).append(f)
+
+    events: list[tuple[float, int, Any]] = (
+        [(b.ts, 0, b.mid) for b in books]
+        + [(f.ts, 1, f) for f in fills]
+        + [(r["ts"], 2, r.get("rate", 0.0)) for r in funding]
+    )
+    events.sort(key=lambda item: (item[0], item[1]))
+
+    ledger = PnLLedger(venue=venue, symbol=coin)
+    ev_idx = 0
+    last_mid = books[0].mid
+    prev_pnl = 0.0
+    out: dict[int, dict[str, Any]] = {}
+
+    for hr in hours:
+        hr_end = float((hr + 1) * 3600)
+        while ev_idx < len(events) and events[ev_idx][0] < hr_end:
+            ts, kind, payload = events[ev_idx]
+            ev_idx += 1
+            if kind == 0:
+                last_mid = payload
+                ledger.mark(ts, last_mid)
+            elif kind == 1:
+                f = payload
+                if f.mid_at_fill is None:
+                    f = Fill(
+                        ts=f.ts, side=f.side, price=f.price, size=f.size,
+                        fee=f.fee, mid_at_fill=last_mid, label=f.label,
+                    )
+                ledger.on_fill(f)
+            else:
+                ledger.on_funding(ts, payload, last_mid)
+        ledger.mark(hr_end, last_mid)
+        total_pnl = ledger.explain(hr_end, last_mid, include_events=False).total_pnl
+        hr_pnl = total_pnl - prev_pnl
+        prev_pnl = total_pnl
+
+        hr_fills = fills_by_hr.get(hr, [])
+        gross = sum(f.price * f.size for f in hr_fills)
+        net_edge_bps = (hr_pnl / gross) * 1e4 if gross > 0 else 0.0
+        hr_mo = markouts_by_hr.get(hr, [])
+        out[hr] = {
+            "utc_hour": datetime.fromtimestamp(hr * 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:00Z"),
+            "fills": len(hr_fills),
+            "gross_notional": gross,
+            "net_pnl": hr_pnl,
+            "net_edge_bps": net_edge_bps,
+            "markout_30s_bps": (sum(hr_mo) / len(hr_mo)) if hr_mo else None,
+        }
+    return out
+
+
+def moving_block_bootstrap_ci(
+    diffs: Sequence[float],
+    *,
+    block_len: int = DEFAULT_BOOTSTRAP_BLOCK_HOURS,
+    n_boot: int = DEFAULT_BOOTSTRAP_SAMPLES,
+    seed: int = 42,
+) -> tuple[float, float] | None:
+    """95% moving-block bootstrap CI of the mean of hourly differences."""
+    n = len(diffs)
+    if n < 2:
+        return None
+    L = min(max(1, block_len), n)
+    blocks = [diffs[i : i + L] for i in range(n - L + 1)]
+    k = math.ceil(n / L)
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_boot):
+        sample: list[float] = []
+        for _ in range(k):
+            sample.extend(rng.choice(blocks))
+        sample = sample[:n]
+        means.append(sum(sample) / n)
+    means.sort()
+    lo_idx = int(0.025 * (n_boot - 1))
+    hi_idx = int(0.975 * (n_boot - 1))
+    return (means[lo_idx], means[hi_idx])
+
+
+def _ci_verdict(ci: tuple[float, float] | None, band: float = EQUIVALENCE_BAND_BPS) -> str:
+    if ci is None:
+        return "inconclusive"
+    lo, hi = ci
+    if lo >= -band and hi <= band:
+        return "pass"
+    if lo > band or hi < -band or (hi - lo) <= 2.0 * band:
+        return "fail"
+    return "inconclusive"
+
+
+def evaluate_equivalence(
+    *,
+    hourly_net_edge_diffs: Sequence[float],
+    hourly_markout_diffs: Sequence[float],
+    live_fills_total: int,
+    replay_fills_total: int,
+    block_len: int = DEFAULT_BOOTSTRAP_BLOCK_HOURS,
+) -> dict[str, Any]:
+    edge_ci = moving_block_bootstrap_ci(hourly_net_edge_diffs, block_len=block_len)
+    mo_ci = moving_block_bootstrap_ci(hourly_markout_diffs, block_len=block_len)
+    edge_status = _ci_verdict(edge_ci)
+    mo_status = _ci_verdict(mo_ci)
+
+    if replay_fills_total > 0:
+        fill_ratio = live_fills_total / replay_fills_total
+        fill_ok = FILL_RATIO_BOUNDS[0] <= fill_ratio <= FILL_RATIO_BOUNDS[1]
+    elif live_fills_total == 0:
+        fill_ratio = 1.0
+        fill_ok = False
+    else:
+        fill_ratio = float("inf")
+        fill_ok = False
+
+    if not fill_ok or edge_status == "fail" or mo_status == "fail":
+        verdict = "fail"
+    elif edge_status == "inconclusive" or mo_status == "inconclusive":
+        verdict = "inconclusive"
+    else:
+        verdict = "pass"
+
+    return {
+        "verdict": verdict,
+        "block_hours": block_len,
+        "net_edge_diff_bps": {
+            "mean": (sum(hourly_net_edge_diffs) / len(hourly_net_edge_diffs)) if hourly_net_edge_diffs else None,
+            "ci": list(edge_ci) if edge_ci is not None else None,
+            "status": edge_status,
+            "n_hours": len(hourly_net_edge_diffs),
+        },
+        "markout_30s_diff_bps": {
+            "mean": (sum(hourly_markout_diffs) / len(hourly_markout_diffs)) if hourly_markout_diffs else None,
+            "ci": list(mo_ci) if mo_ci is not None else None,
+            "status": mo_status,
+            "n_hours": len(hourly_markout_diffs),
+        },
+        "fill_ratio": {
+            "value": fill_ratio if math.isfinite(fill_ratio) else None,
+            "live_fills": live_fills_total,
+            "replay_fills": replay_fills_total,
+            "passed": fill_ok,
+            "bounds": list(FILL_RATIO_BOUNDS),
+        },
+    }
+
+
+def _percentiles(values: Sequence[float]) -> dict[str, Any]:
+    if not values:
+        return {"count": 0, "p50": None, "p95": None, "p99": None}
+    ordered = sorted(values)
+    n = len(ordered)
+
+    def _pct(p: float) -> float:
+        pos = p * (n - 1)
+        lo = math.floor(pos)
+        hi = math.ceil(pos)
+        if lo == hi:
+            return ordered[lo]
+        return ordered[lo] + (pos - lo) * (ordered[hi] - ordered[lo])
+
+    return {"count": n, "p50": _pct(0.50), "p95": _pct(0.95), "p99": _pct(0.99)}
+
+
+def compute_lifecycle_diagnostics(
+    lifecycle: Sequence[dict[str, Any]],
+    fills: Sequence[dict[str, Any]],
+    *,
+    liquidation_trade_ids: set[Any] | None = None,
+) -> dict[str, Any]:
+    submits: dict[str, float] = {}
+    cancel_sents: dict[str, float] = {}
+    place_latencies_s: list[float] = []
+    cancel_latencies_s: list[float] = []
+    post_only_rejects = 0
+    rate_limit_429s = 0
+
+    for ev in sorted(lifecycle, key=lambda r: float(r.get("ts_ms", 0))):
+        kind = ev.get("event")
+        ts_s = float(ev["ts_ms"]) / 1000.0
+        cid = ev.get("client_order_index")
+        cid_key = str(cid) if cid is not None else None
+        if kind == "submit" and cid_key is not None:
+            submits[cid_key] = ts_s
+        elif kind == "resting_confirmed" and cid_key is not None and cid_key in submits:
+            place_latencies_s.append(max(0.0, ts_s - submits.pop(cid_key)))
+        elif kind == "cancel_sent" and cid_key is not None:
+            cancel_sents[cid_key] = ts_s
+        elif kind == "cancel_confirmed" and cid_key is not None and cid_key in cancel_sents:
+            cancel_latencies_s.append(max(0.0, ts_s - cancel_sents.pop(cid_key)))
+        elif kind == "reject":
+            reason = str(ev.get("reason") or "").lower()
+            if ev.get("post_only") or "post" in reason:
+                post_only_rejects += 1
+        elif kind == "rate_limit_429":
+            rate_limit_429s += 1
+
+    liq_ids = {str(x) for x in (liquidation_trade_ids or ())}
+    liq_fills = 0
+    for f in fills:
+        tid = f.get("trade_id")
+        if f.get("is_liquidation") is True or (tid is not None and str(tid) in liq_ids):
+            liq_fills += 1
+
+    return {
+        "place_latency_s": _percentiles(place_latencies_s),
+        "cancel_latency_s": _percentiles(cancel_latencies_s),
+        "post_only_rejects": post_only_rejects,
+        "rate_limit_429s": rate_limit_429s,
+        "liquidation_fills": liq_fills,
+        "liquidation_fill_share": (liq_fills / len(fills)) if fills else 0.0,
+    }
+
+
+def _matched_fill_share(
+    live_fills: Sequence[Fill],
+    replay_fills: Sequence[Fill],
+    *,
+    price_tick: float | None,
+    window_s: float = MATCH_WINDOW_S,
+) -> float:
+    if not live_fills:
+        return 1.0 if not replay_fills else 0.0
+    used_replay: set[int] = set()
+    matched = 0
+    for lf in live_fills:
+        tol = max((price_tick or 0.0) * 0.5, lf.price * 1e-9, 1e-9)
+        for idx, rf in enumerate(replay_fills):
+            if idx in used_replay:
+                continue
+            if rf.side == lf.side and abs(rf.price - lf.price) <= tol and abs(rf.ts - lf.ts) <= window_s:
+                used_replay.add(idx)
+                matched += 1
+                break
+    return matched / len(live_fills)
+
+
+def _format_markdown_report(report: dict[str, Any]) -> str:
+    eq = report["equivalence"]
+    diag = report["diagnostics"]
+    lines = [
+        "# Lighter Soak Equivalence Report",
+        "",
+        f"- **Verdict**: `{eq['verdict']}`",
+        f"- **Net edge diff (bps, 95% CI)**: `{eq['net_edge_diff_bps']['ci']}` ({eq['net_edge_diff_bps']['status']})",
+        f"- **30 s markout diff (bps, 95% CI)**: `{eq['markout_30s_diff_bps']['ci']}` ({eq['markout_30s_diff_bps']['status']})",
+        f"- **Pooled fill ratio (live/replay)**: `{eq['fill_ratio']['value']}` "
+        f"({eq['fill_ratio']['live_fills']}/{eq['fill_ratio']['replay_fills']}, passed={eq['fill_ratio']['passed']})",
+        f"- **Matched fill share (<=2s same side/price)**: `{diag['matched_fill_share']:.4f}`",
+        f"- **Place latency (s)**: p50={diag['place_latency_s']['p50']}, p95={diag['place_latency_s']['p95']}, p99={diag['place_latency_s']['p99']}",
+        f"- **Cancel latency (s)**: p50={diag['cancel_latency_s']['p50']}, p95={diag['cancel_latency_s']['p95']}, p99={diag['cancel_latency_s']['p99']}",
+        f"- **Post-only rejects**: `{diag['post_only_rejects']}`",
+        f"- **429 rate limits**: `{diag['rate_limit_429s']}`",
+        f"- **Liquidation fill share**: `{diag['liquidation_fill_share']:.4f}`",
+        "",
+        "## Per UTC Hour",
+        "",
+        "| UTC Hour | Live Fills | Replay Fills | Live Edge (bps) | Replay Edge (bps) | Live 30s MO (bps) | Replay 30s MO (bps) |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for row in report["hourly"]:
+        l_mo = f"{row['live']['markout_30s_bps']:.2f}" if row["live"]["markout_30s_bps"] is not None else "n/a"
+        r_mo = f"{row['replay']['markout_30s_bps']:.2f}" if row["replay"]["markout_30s_bps"] is not None else "n/a"
+        lines.append(
+            f"| {row['utc_hour']} | {row['live']['fills']} | {row['replay']['fills']} "
+            f"| {row['live']['net_edge_bps']:.2f} | {row['replay']['net_edge_bps']:.2f} "
+            f"| {l_mo} | {r_mo} |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _load_funding_csv(path: Path | None) -> list[dict[str, float]]:
+    if path is None or not path.is_file():
+        return []
+    with path.open("r", newline="", encoding="utf-8") as fh:
+        return [{"ts": float(r["ts"]), "rate": float(r["rate"])} for r in csv.DictReader(fh)]
+
+
+def compare_soak(
+    *,
+    tape_dir: Path,
+    run_dir: Path,
+    out_dir: Path | None = None,
+    funding_csv: Path | None = None,
+    block_hours: int = DEFAULT_BOOTSTRAP_BLOCK_HOURS,
+) -> dict[str, Any]:
+    cfg_dict = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+    lifecycle = _read_jsonl(run_dir / "lifecycle.jsonl")
+    fills_path = run_dir / "fills.jsonl"
+    if not fills_path.is_file() and (run_dir / "fills").is_file():
+        fills_path = run_dir / "fills"
+    raw_fills = _read_jsonl(fills_path)
+
+    coin = str(cfg_dict["coin"]).upper()
+    sanitized = load_and_sanitize_tape(tape_dir, coin, fills=raw_fills, lifecycle=lifecycle)
+    if not sanitized.replay.books:
+        raise ValueError(f"no L2 books in tape {tape_dir} for {coin}")
+
+    funding = _load_funding_csv(funding_csv)
+    replay_metrics, replay_maker_fills = _run_harness_replay(sanitized.replay, cfg_dict, funding=funding)
+
+    live_maker_fills = sorted(
+        [
+            Fill(
+                ts=float(f["ts_ms"]) / 1000.0,
+                side=_normalize_fill_side(str(f["side"])),
+                price=float(f["price"]),
+                size=float(f["size"]),
+                fee=float(f.get("fee", 0.0)),
+                mid_at_fill=float(f["mid"]) if f.get("mid") is not None else None,
+                label=str(f.get("label", "maker")),
+            )
+            for f in raw_fills
+            if f.get("label", "maker") == "maker"
+        ],
+        key=lambda f: f.ts,
+    )
+
+    h_start = int(sanitized.replay.books[0].ts // 3600)
+    h_end = int(sanitized.replay.books[-1].ts // 3600)
+    hours = list(range(h_start, h_end + 1))
+
+    venue = str(cfg_dict.get("exchange", "lighter"))
+    live_hourly = _hourly_series(
+        live_maker_fills, sanitized.replay.books, funding, venue=venue, coin=coin, hours=hours,
+    )
+    replay_hourly = _hourly_series(
+        replay_maker_fills, sanitized.replay.books, funding, venue=venue, coin=coin, hours=hours,
+    )
+
+    hourly_rows = []
+    edge_diffs: list[float] = []
+    mo_diffs: list[float] = []
+    for hr in hours:
+        lh = live_hourly[hr]
+        rh = replay_hourly[hr]
+        hourly_rows.append({"utc_hour": lh["utc_hour"], "live": lh, "replay": rh})
+        if lh["fills"] > 0 or rh["fills"] > 0:
+            edge_diffs.append(lh["net_edge_bps"] - rh["net_edge_bps"])
+        if lh["markout_30s_bps"] is not None and rh["markout_30s_bps"] is not None:
+            mo_diffs.append(lh["markout_30s_bps"] - rh["markout_30s_bps"])
+
+    eq = evaluate_equivalence(
+        hourly_net_edge_diffs=edge_diffs,
+        hourly_markout_diffs=mo_diffs,
+        live_fills_total=len(live_maker_fills),
+        replay_fills_total=len(replay_maker_fills),
+        block_len=block_hours,
+    )
+    diag = compute_lifecycle_diagnostics(
+        lifecycle, raw_fills, liquidation_trade_ids=sanitized.liquidation_trade_ids,
+    )
+    diag["matched_fill_share"] = _matched_fill_share(
+        live_maker_fills,
+        replay_maker_fills,
+        price_tick=float(cfg_dict["price_tick"]) if cfg_dict.get("price_tick") is not None else None,
+    )
+
+    report = {
+        "coin": coin,
+        "tape_sanitization": {
+            "removed_own_trades": sanitized.removed_own_trades,
+            "adjusted_book_snapshots": sanitized.adjusted_book_snapshots,
+        },
+        "equivalence": eq,
+        "diagnostics": diag,
+        "replay_metrics": replay_metrics,
+        "hourly": hourly_rows,
+    }
+
+    dest = out_dir or run_dir
+    dest.mkdir(parents=True, exist_ok=True)
+    (dest / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (dest / "report.md").write_text(_format_markdown_report(report), encoding="utf-8")
+    return report
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tape-dir", required=True, type=Path)
+    parser.add_argument("--run-dir", required=True, type=Path)
+    parser.add_argument("--out", type=Path, default=None)
+    parser.add_argument("--funding-csv", type=Path, default=None)
+    parser.add_argument("--block-hours", type=int, default=DEFAULT_BOOTSTRAP_BLOCK_HOURS)
+    args = parser.parse_args()
+
+    report = compare_soak(
+        tape_dir=args.tape_dir,
+        run_dir=args.run_dir,
+        out_dir=args.out,
+        funding_csv=args.funding_csv,
+        block_hours=args.block_hours,
+    )
+    print(json.dumps(report["equivalence"], indent=2))
+    return 0 if report["equivalence"]["verdict"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
