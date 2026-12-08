@@ -130,11 +130,15 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
                 for row in data:
                     if row.get("coin") != coin or row.get("side") not in {"A", "B"}:
                         continue
+                    price = float(row["px"])
+                    size = float(row["sz"])
+                    if not (math.isfinite(price) and math.isfinite(size)) or price <= 0 or size <= 0:
+                        continue
                     trade = Backtrade(
                         ts=float(row["time"]) / 1000.0,
                         side="buy" if row["side"] == "B" else "sell",
-                        price=float(row["px"]),
-                        size=float(row["sz"]),
+                        price=price,
+                        size=size,
                     )
                     key = row.get("tid", row.get("trade_id"))  # HL tid / Lighter trade_id
                     trades_by_id[key if key is not None else (trade.ts, trade.side, trade.price, trade.size)] = trade

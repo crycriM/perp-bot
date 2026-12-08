@@ -228,8 +228,11 @@ class BookState:
 class MarketMux:
     """Deduplicate two socket streams while each socket keeps its own book."""
 
-    def __init__(self, coin: str) -> None:
+    def __init__(self, coin: str, book_depth: int = BOOK_DEPTH) -> None:
+        if book_depth < 1:
+            raise ValueError("book_depth must be >= 1")
         self.coin = coin
+        self.book_depth = book_depth
         self.last_book_nonce: Optional[int] = None
         self.seen_trades: set = set()
 
@@ -242,10 +245,14 @@ class MarketMux:
             if self.last_book_nonce is not None and nonce <= self.last_book_nonce:
                 return None
             self.last_book_nonce = nonce
-        return book.to_hl_event(self.coin, parsed["ts_ms"] or int(time.time() * 1000))
+        return book.to_hl_event(
+            self.coin, parsed["ts_ms"] or int(time.time() * 1000), depth=self.book_depth,
+        )
 
-    def trade_event(self, trades: list[dict]) -> Optional[dict[str, Any]]:
-        fresh = trades_to_events(trades, self.seen_trades)
+    def trade_event(
+        self, trades: list[dict], liquidation_trades: Optional[list[dict]] = None,
+    ) -> Optional[dict[str, Any]]:
+        fresh = _trades_and_liquidations_to_events(trades, liquidation_trades or [], self.seen_trades)
         return {"channel": "trades", "data": fresh} if fresh else None
 
 
@@ -284,12 +291,27 @@ def trades_to_events(trades: list[dict], seen: set) -> list[dict]:
     return rest_trades_to_events(fresh)
 
 
+def _trades_and_liquidations_to_events(
+    trades: list[dict], liquidation_trades: list[dict], seen: set,
+) -> list[dict]:
+    events = trades_to_events(trades, seen)
+    if liquidation_trades:
+        liq_events = trades_to_events(liquidation_trades, seen)
+        for row in liq_events:
+            row["liquidation"] = True
+        events.extend(liq_events)
+    return events
+
+
 def ws_trades_to_events(message: dict, seen: set) -> list[dict]:
     """Unseen trades from a `trade:{id}` WS message, HL-shaped (dedupes via `seen`)."""
     if not str(message.get("channel", "")).startswith("trade:"):
         return []
-    # ponytail: liquidation_trades not captured; add if liquidation flow matters for calibration
-    return trades_to_events(message.get("trades") or [], seen)
+    return _trades_and_liquidations_to_events(
+        message.get("trades") or [],
+        message.get("liquidation_trades") or [],
+        seen,
+    )
 
 
 def _count_message(counts: dict, event: dict) -> None:
@@ -309,7 +331,10 @@ async def capture(
     sockets_per_market: int = SOCKETS_PER_MARKET,
     fault_after_s: Optional[float] = None, fault_duration_s: float = 3,
     planned_end_ts: Optional[float] = None,
+    book_depth: int = BOOK_DEPTH,
 ) -> dict:
+    if book_depth < 1:
+        raise ValueError("book_depth must be >= 1")
     duration = _capture_duration(duration, planned_end_ts, time.time())
     _validate_fault_window(duration, fault_after_s, fault_duration_s)
     global SYMBOL_FOR_MARKET_ID
@@ -348,7 +373,7 @@ async def capture(
         }
         for coin in markets
     }
-    muxes = {coin: MarketMux(coin) for coin in markets}
+    muxes = {coin: MarketMux(coin, book_depth=book_depth) for coin in markets}
     ready_sockets = {coin: set() for coin in markets}
     ever_ready = {coin: False for coin in markets}
     gap_started_ms = {coin: None for coin in markets}
@@ -477,7 +502,10 @@ async def capture(
                             mark_ready(coin, market_id, socket_id)
                         continue
                     if str(payload.get("channel", "")).startswith("trade:"):
-                        event = muxes[coin].trade_event(payload.get("trades") or [])
+                        event = muxes[coin].trade_event(
+                            payload.get("trades") or [],
+                            payload.get("liquidation_trades") or [],
+                        )
                         if event:
                             write(event, received_at_ms)
 
@@ -745,7 +773,11 @@ def main() -> int:
                         help="seconds before one controlled all-socket public-feed gap")
     parser.add_argument("--fault-duration", type=float, default=3.0,
                         help="controlled gap duration in seconds (default: 3)")
+    parser.add_argument("--book-depth", type=int, default=BOOK_DEPTH,
+                        help="L2 levels per side to record (default: 20)")
     args = parser.parse_args()
+    if args.book_depth < 1:
+        parser.error("--book-depth must be >= 1")
     duration = args.minutes * 60.0 if args.minutes else args.duration
     if not 0 < duration <= 86400:
         parser.error("duration must be in (0, 86400]")
@@ -763,6 +795,7 @@ def main() -> int:
         markets, duration, output,
         fault_after_s=args.fault_after, fault_duration_s=args.fault_duration,
         planned_end_ts=args.planned_end_ts,
+        book_depth=args.book_depth,
     ))
     print(json.dumps(summary, indent=2))
     return 0 if summary["passed"] else 1
