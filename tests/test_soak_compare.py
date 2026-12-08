@@ -1,0 +1,288 @@
+"""Tests for WP-A5: scripts/soak_compare.py."""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+from pathlib import Path
+
+import pytest
+
+from mm_core.inventory import Caps
+from mm_core.regime import GateConfig
+from mm_core.risk_policy import RiskConfig
+
+from perp_bot.backtest import Backtest, BacktestBook, Backtrade, Strategy
+from perp_bot.config import PerpPairConfig
+
+
+def _write_gz_events(path: Path, events: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
+def test_sanitize_tape_removes_own_trades_and_subtracts_resting_size(tmp_path):
+    from soak_compare import load_and_sanitize_tape
+
+    tape_dir = tmp_path / "tape"
+    # Books at t=1.0, 2.0, 3.0, 4.0 (ms: 1000..4000)
+    # Order rests at bid 1999.0 size 0.05 from t=1.5 (1500ms) to t=3.5 (3500ms).
+    events = [
+        {"channel": "l2Book", "data": {"coin": "ETH", "time": 1000, "levels": [[{"px": "1999.0", "sz": "0.10"}], [{"px": "2001.0", "sz": "0.20"}]]}},
+        {"channel": "l2Book", "data": {"coin": "ETH", "time": 2000, "levels": [[{"px": "1999.0", "sz": "0.10"}, {"px": "1998.0", "sz": "0.50"}], [{"px": "2001.0", "sz": "0.20"}]]}},
+        {"channel": "l2Book", "data": {"coin": "ETH", "time": 3000, "levels": [[{"px": "1999.0", "sz": "0.05"}, {"px": "1998.0", "sz": "0.50"}], [{"px": "2001.0", "sz": "0.20"}]]}},
+        {"channel": "l2Book", "data": {"coin": "ETH", "time": 4000, "levels": [[{"px": "1999.0", "sz": "0.10"}], [{"px": "2001.0", "sz": "0.20"}]]}},
+        {"channel": "trades", "data": [
+            {"coin": "ETH", "side": "A", "px": 1999.0, "sz": 0.05, "time": 2500, "tid": 111},
+            {"coin": "ETH", "side": "B", "px": 2001.0, "sz": 0.02, "time": 2600, "tid": 222, "liquidation": True},
+        ]},
+    ]
+    _write_gz_events(tape_dir / "events.jsonl.gz", events)
+
+    lifecycle = [
+        {"event": "resting_confirmed", "ts_ms": 1500, "client_order_index": "1", "side": "bid", "price": 1999.0, "size": 0.05},
+        {"event": "cancel_confirmed", "ts_ms": 3500, "client_order_index": "1", "side": "bid", "price": 1999.0, "size": 0.05},
+    ]
+    fills = [
+        {"ts_ms": 2500, "trade_id": 111, "client_order_index": "1", "side": "buy", "price": 1999.0, "size": 0.05, "fee": 0.0},
+    ]
+
+    sanitized = load_and_sanitize_tape(tape_dir, "ETH", fills=fills, lifecycle=lifecycle)
+
+    # Own trade 111 removed; trade 222 kept
+    assert [(t.ts, t.side, t.price, t.size) for t in sanitized.replay.trades] == [
+        (2.6, "buy", 2001.0, 0.02),
+    ]
+    assert sanitized.liquidation_trade_ids == {222}
+
+    # Book 0 (t=1.0): before resting_confirmed -> untouched (0.10)
+    assert sanitized.replay.books[0].bids == ((1999.0, 0.10),)
+    # Book 1 (t=2.0): during resting -> 0.10 - 0.05 = 0.05
+    assert sanitized.replay.books[1].bids == ((1999.0, pytest.approx(0.05)), (1998.0, 0.50))
+    # Book 2 (t=3.0): during resting -> 0.05 - 0.05 = 0.0 -> level removed, 1998.0 becomes best bid
+    assert sanitized.replay.books[2].bids == ((1998.0, 0.50),)
+    # Book 3 (t=4.0): after cancel_confirmed -> untouched (0.10)
+    assert sanitized.replay.books[3].bids == ((1999.0, 0.10),)
+
+
+def _build_synthetic_soak(tmp_path: Path, *, shift_live_price_bps: float = 0.0, drop_live_fills: bool = False):
+    """Build an 8-hour synthetic tape and matching run_dir where replay == live (when shift=0)."""
+    base_ts = 1700006400  # exact UTC hour boundary (2023-11-14T22:00:00Z)
+    cfg_dict = {
+        "coin": "ETH",
+        "market_id": 0,
+        "exchange": "lighter",
+        "start_equity": 300.0,
+        "leverage": 4,
+        "tick_s": 1.0,
+        "decision_interval_s": 1.0,
+        "quote_refresh_s": 60.0,
+        "quote_size": 0.01,
+        "price_tick": 0.01,
+        "size_step": 0.0001,
+        "min_quote_notional": 10.0,
+        "max_position_multiple": 5.0,
+        "max_creates_per_min": 36,
+        "max_cancels_per_min": 36,
+        "place_latency_s": 0.0,
+        "cancel_latency_s": 0.0,
+        "policy": {
+            "pricing_model": "fixed",
+            "gamma": 0.02,
+            "kappa": 0.5,
+            "fixed_half_spread_bps": 10.0,
+            "maker_fee_bps": 0.0,
+            "taker_fee_bps": 0.0,
+            "min_edge_bps": 3.0,
+            "quote_reprice_bps": 2.0,
+            "quote_post_only_buffer_bps": 1.0,
+            "max_market_data_age_s": 120.0,
+        },
+        "risk": {
+            "max_drawdown_pct": 1.0,
+            "toxic_markout_bps": -1.0,
+            "regime_stop": False,
+        },
+    }
+
+    # Every 10 minutes across 8 hours (480 minutes): emit books every 30s and alternating sell/buy trades
+    events = []
+    books = []
+    trades = []
+    tid = 1000
+    for hour in range(8):
+        for step in range(0, 3600, 30):
+            t_s = base_ts + hour * 3600 + step
+            t_ms = t_s * 1000
+            mid = 2000.0
+            events.append({
+                "channel": "l2Book",
+                "data": {
+                    "coin": "ETH",
+                    "time": t_ms,
+                    "levels": [
+                        [{"px": "1999.5", "sz": "1.0"}],
+                        [{"px": "2000.5", "sz": "1.0"}],
+                    ],
+                },
+            })
+            books.append(BacktestBook(ts=float(t_s), bids=((1999.5, 1.0),), asks=((2000.5, 1.0),)))
+            # Twice per hour: a sell sweeping bid (at t+150s) and a buy sweeping ask (at t+300s)
+            if step in (150, 450, 750):
+                tid += 1
+                events.append({
+                    "channel": "trades",
+                    "data": [{
+                        "coin": "ETH", "side": "A", "px": 1997.0, "sz": 0.05,
+                        "time": t_ms + 1000, "tid": tid,
+                    }],
+                })
+                trades.append(Backtrade(ts=float(t_s + 1), side="sell", price=1997.0, size=0.05))
+            elif step in (300, 600, 900):
+                tid += 1
+                events.append({
+                    "channel": "trades",
+                    "data": [{
+                        "coin": "ETH", "side": "B", "px": 2003.0, "sz": 0.05,
+                        "time": t_ms + 1000, "tid": tid,
+                    }],
+                })
+                trades.append(Backtrade(ts=float(t_s + 1), side="buy", price=2003.0, size=0.05))
+
+    # Run clean Backtest to obtain the exact ground-truth replay fills
+    cfg = PerpPairConfig(
+        coin="ETH",
+        pricing_model="fixed",
+        gamma=0.02,
+        kappa=0.5,
+        fixed_half_spread_bps=10.0,
+        maker_fee_bps=0.0,
+        taker_fee_bps=0.0,
+        min_edge_bps=3.0,
+        quote_reprice_bps=2.0,
+        quote_post_only_buffer_bps=1.0,
+        max_market_data_age_s=120.0,
+        quote_size=0.01,
+        price_tick=0.01,
+        min_quote_notional=10.0,
+        caps=Caps(max_position=0.05, critical_position=0.10),
+        risk=RiskConfig(gate=GateConfig(regime_stop=False), max_drawdown_pct=1.0, toxic_markout_bps=-1.0),
+    )
+    bt = Backtest(
+        cfg, start_equity=300.0, decision_interval_s=1.0, quote_refresh_s=60.0,
+        flatten_at_end=True, max_creates_per_min=36, max_cancels_per_min=36,
+    )
+    bt.set_strategy(Strategy(cfg))
+    for b in books:
+        bt.add_book(b)
+    bt.load_trades(trades)
+    asyncio.run(bt.run(duration_s=8 * 3600.0, tick_s=30.0))
+
+    live_fills = []
+    for idx, f in enumerate(bt._pnl.fills):
+        if f.label != "maker":
+            continue
+        if drop_live_fills and idx % 2 == 0:
+            continue
+        px = f.price * (1.0 + (shift_live_price_bps / 1e4 if f.side == "buy" else -shift_live_price_bps / 1e4))
+        live_fills.append({
+            "ts_ms": int(f.ts * 1000),
+            "trade_id": 900_000 + idx,
+            "client_order_index": str(idx + 1),
+            "side": f.side,
+            "price": px,
+            "size": f.size,
+            "fee": f.fee,
+            "label": "maker",
+        })
+
+    tape_dir = tmp_path / "tape"
+    run_dir = tmp_path / "run"
+    _write_gz_events(tape_dir / "events.jsonl.gz", events)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+    _write_jsonl(run_dir / "fills.jsonl", live_fills)
+    _write_jsonl(run_dir / "lifecycle.jsonl", [
+        {"event": "submit", "ts_ms": base_ts * 1000, "client_order_index": "1", "side": "bid", "price": 1998.0, "size": 0.01},
+        {"event": "resting_confirmed", "ts_ms": base_ts * 1000 + 500, "client_order_index": "1", "side": "bid", "price": 1998.0, "size": 0.01},
+        {"event": "cancel_sent", "ts_ms": base_ts * 1000 + 1000, "client_order_index": "1", "side": "bid", "price": 1998.0, "size": 0.01},
+        {"event": "cancel_confirmed", "ts_ms": base_ts * 1000 + 1800, "client_order_index": "1", "side": "bid", "price": 1998.0, "size": 0.01},
+    ])
+    return tape_dir, run_dir
+
+
+def test_soak_compare_synthetic_live_equals_replay_passes(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    out_dir = tmp_path / "report"
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=out_dir)
+
+    assert report["equivalence"]["verdict"] == "pass"
+    assert report["equivalence"]["fill_ratio"]["value"] == pytest.approx(1.0)
+    assert report["equivalence"]["net_edge_diff_bps"]["ci"][0] >= -1.0
+    assert report["equivalence"]["net_edge_diff_bps"]["ci"][1] <= 1.0
+    assert report["equivalence"]["markout_30s_diff_bps"]["ci"][0] >= -1.0
+    assert report["equivalence"]["markout_30s_diff_bps"]["ci"][1] <= 1.0
+    assert report["diagnostics"]["matched_fill_share"] == pytest.approx(1.0)
+    assert (out_dir / "report.json").is_file()
+    assert (out_dir / "report.md").is_file()
+
+
+def test_soak_compare_shifted_live_fails(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path, shift_live_price_bps=5.0)
+    out_dir = tmp_path / "report_shifted"
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=out_dir)
+    assert report["equivalence"]["verdict"] == "fail"
+
+    tape_dir2, run_dir2 = _build_synthetic_soak(tmp_path / "drop", drop_live_fills=True)
+    out_dir2 = tmp_path / "report_dropped"
+    report2 = compare_soak(tape_dir=tape_dir2, run_dir=run_dir2, out_dir=out_dir2)
+    assert report2["equivalence"]["verdict"] == "fail"
+
+
+def test_soak_compare_wide_ci_is_inconclusive():
+    from soak_compare import evaluate_equivalence
+
+    res = evaluate_equivalence(
+        hourly_net_edge_diffs=[-5.0, 5.0, -5.0, 5.0, -5.0, 5.0, -5.0, 5.0],
+        hourly_markout_diffs=[0.0] * 8,
+        live_fills_total=100,
+        replay_fills_total=100,
+    )
+    assert res["verdict"] == "inconclusive"
+
+
+def test_soak_compare_diagnostics_latencies_rejects_429_and_liquidations(tmp_path):
+    from soak_compare import compute_lifecycle_diagnostics
+
+    lifecycle = [
+        {"event": "submit", "ts_ms": 1000, "client_order_index": "1", "side": "bid", "price": 2000.0, "size": 0.01},
+        {"event": "resting_confirmed", "ts_ms": 1500, "client_order_index": "1", "side": "bid", "price": 2000.0, "size": 0.01},
+        {"event": "cancel_sent", "ts_ms": 2000, "client_order_index": "1", "side": "bid", "price": 2000.0, "size": 0.01},
+        {"event": "cancel_confirmed", "ts_ms": 2800, "client_order_index": "1", "side": "bid", "price": 2000.0, "size": 0.01},
+        {"event": "submit", "ts_ms": 3000, "client_order_index": "2", "side": "ask", "price": 2001.0, "size": 0.01},
+        {"event": "resting_confirmed", "ts_ms": 4000, "client_order_index": "2", "side": "ask", "price": 2001.0, "size": 0.01},
+        {"event": "reject", "ts_ms": 4500, "client_order_index": "3", "reason": "post-only would cross", "post_only": True},
+        {"event": "rate_limit_429", "ts_ms": 5000, "endpoint": "sendTxBatch"},
+    ]
+    fills = [
+        {"ts_ms": 1600, "trade_id": 10, "side": "buy", "price": 2000.0, "size": 0.01, "is_liquidation": True},
+        {"ts_ms": 4200, "trade_id": 11, "side": "sell", "price": 2001.0, "size": 0.01, "is_liquidation": False},
+    ]
+    diag = compute_lifecycle_diagnostics(lifecycle, fills, liquidation_trade_ids={10})
+    assert diag["place_latency_s"]["p50"] == pytest.approx(0.75)
+    assert diag["cancel_latency_s"]["p50"] == pytest.approx(0.8)
+    assert diag["post_only_rejects"] == 1
+    assert diag["rate_limit_429s"] == 1
+    assert diag["liquidation_fill_share"] == pytest.approx(0.5)
