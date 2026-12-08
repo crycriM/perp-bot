@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from mm_core.contracts import ExecIntent, MarketSnapshot, QuoteSpec
 from mm_core.inventory import Caps, PerpInventory
@@ -75,6 +75,187 @@ class BacktestDecisionRecord:
     regime_history_span_s: float | None = None
 
 
+@dataclass(frozen=True)
+class PlannedOrder:
+    """Single desired maker order emitted by the shared order planner."""
+
+    side: str
+    price: float
+    size: float
+    reduce_only: bool
+
+
+@dataclass(frozen=True)
+class QuotePlan:
+    """Result of turning an ExecIntent into desired resting quotes + refresh decision."""
+
+    desired: tuple[PlannedOrder, ...]
+    needs_refresh: bool
+    cancel_resting: bool
+    place_orders: tuple[PlannedOrder, ...]
+    deferred_by_rate_budget: bool
+    cancels_needed: int
+    creates_needed: int
+
+
+@dataclass(frozen=True)
+class DecisionStepResult:
+    """Per-decision output shared by Backtest.run and live soak loops."""
+
+    intent: ExecIntent | None
+    plan: QuotePlan | None
+    decision: Decision | None
+    urgency: str | None
+    regime: Any = None
+    regime_gate: Any = None
+    reason: str | None = None
+
+
+def plan_quote_orders(
+    intent: ExecIntent | None,
+    config: Any,
+    *,
+    mid: float,
+    ts: float,
+    last_market_ts: float,
+    best_bid: float | None,
+    best_ask: float | None,
+    resting_orders: Sequence[Mapping[str, Any]],
+    last_quote_ts: float,
+    quote_refresh_s: float,
+    max_creates_per_min: int | None = None,
+    max_cancels_per_min: int | None = None,
+    create_timestamps: Sequence[float] = (),
+    cancel_timestamps: Sequence[float] = (),
+) -> QuotePlan:
+    """Turn a quote ExecIntent into clamped/snapped/filtered orders and decide refresh.
+
+    Applies optional rolling-60s create/cancel caps when configured (default off).
+    """
+    uncancelled = [
+        o for o in resting_orders
+        if o.get("cancel_at") is None and not o.get("cancelling")
+    ]
+    if intent is None or intent.quote is None:
+        return QuotePlan(
+            desired=(),
+            needs_refresh=bool(resting_orders),
+            cancel_resting=bool(uncancelled),
+            place_orders=(),
+            deferred_by_rate_budget=False,
+            cancels_needed=len(uncancelled),
+            creates_needed=0,
+        )
+
+    raw = [
+        (side, getattr(intent.quote, f"{side}_price"), getattr(intent.quote, f"{side}_size"))
+        for side in ("bid", "ask")
+        if getattr(intent.quote, f"{side}_price") is not None
+        and getattr(intent.quote, f"{side}_size") > 0
+    ]
+    if best_bid is not None and best_ask is not None:
+        buffer = config.quote_post_only_buffer_bps / 1e4
+        raw = [
+            (
+                side,
+                min(price, best_bid * (1 - buffer))
+                if side == "bid"
+                else max(price, best_ask * (1 + buffer)),
+                size,
+            )
+            for side, price, size in raw
+        ]
+    if config.price_tick is not None:
+        rounded = []
+        for side, price, size in raw:
+            snapped = _quote_price(price, size, config.price_tick, round_up=(side == "ask"))
+            if snapped is not None:
+                rounded.append((side, snapped, size))
+        raw = rounded
+    raw = [
+        (side, price, size)
+        for side, price, size in raw
+        if price * size >= config.min_quote_notional
+    ]
+    if (
+        config.max_market_data_age_s is not None
+        and ts - last_market_ts > config.max_market_data_age_s
+    ):
+        raw = []
+
+    cur_inv = intent.current_inventory or 0
+    desired = tuple(
+        PlannedOrder(
+            side=side,
+            price=price,
+            size=size,
+            reduce_only=(cur_inv > 0 and side == "ask") or (cur_inv < 0 and side == "bid"),
+        )
+        for side, price, size in raw
+    )
+    desired_by_side = {o.side: (o.price, o.size) for o in desired}
+    needs_refresh = len(resting_orders) != len(desired)
+    for order in resting_orders:
+        wanted = desired_by_side.get(order["side"])
+        needs_refresh |= wanted is None or (
+            wanted is not None
+            and (
+                order["size"] > wanted[1] + 1e-12
+                or quote_refresh_reason(
+                    side="buy" if order["side"] == "bid" else "sell",
+                    price=order["price"],
+                    desired_price=wanted[0],
+                    mid=mid,
+                    age_s=ts - last_quote_ts,
+                    max_age_s=quote_refresh_s,
+                    reprice_bps=config.quote_reprice_bps,
+                    min_edge_bps=config.maker_fee_bps + config.min_edge_bps,
+                ) is not None
+            )
+        )
+
+    cancels_needed = len(uncancelled) if (needs_refresh and resting_orders) else 0
+    creates_needed = len(desired) if (needs_refresh or not resting_orders) else 0
+    recent_cancels = sum(1 for t_ev in cancel_timestamps if ts - t_ev < 60.0)
+    recent_creates = sum(1 for t_ev in create_timestamps if ts - t_ev < 60.0)
+
+    deferred = False
+    if needs_refresh:
+        if (
+            max_cancels_per_min is not None
+            and cancels_needed > 0
+            and recent_cancels + cancels_needed > max_cancels_per_min
+        ):
+            deferred = True
+        if (
+            max_creates_per_min is not None
+            and creates_needed > 0
+            and recent_creates + creates_needed > max_creates_per_min
+        ):
+            deferred = True
+
+    if deferred:
+        return QuotePlan(
+            desired=desired,
+            needs_refresh=False,
+            cancel_resting=False,
+            place_orders=(),
+            deferred_by_rate_budget=True,
+            cancels_needed=cancels_needed,
+            creates_needed=creates_needed,
+        )
+
+    return QuotePlan(
+        desired=desired,
+        needs_refresh=needs_refresh,
+        cancel_resting=bool(needs_refresh and uncancelled),
+        place_orders=desired if not resting_orders else (),
+        deferred_by_rate_budget=False,
+        cancels_needed=cancels_needed,
+        creates_needed=creates_needed,
+    )
+
+
 def infer_tick_s_from_snapshots(snapshots: list[MarketSnapshot], default: float = 1.0) -> float:
     """Infer a replay step from sparse market snapshots.
 
@@ -107,17 +288,25 @@ class Backtest:
         quote_refresh_s: float | None = None,
         flatten_at_end: bool = False,
         drop_every_second_fill: bool = False,
+        max_creates_per_min: int | None = None,
+        max_cancels_per_min: int | None = None,
     ):
         if decision_interval_s is not None and decision_interval_s <= 0:
             raise ValueError("decision_interval_s must be positive")
         if quote_refresh_s is not None and quote_refresh_s <= 0:
             raise ValueError("quote_refresh_s must be positive")
+        if max_creates_per_min is not None and max_creates_per_min <= 0:
+            raise ValueError("max_creates_per_min must be positive")
+        if max_cancels_per_min is not None and max_cancels_per_min <= 0:
+            raise ValueError("max_cancels_per_min must be positive")
         self.config = config
         self.start_equity = start_equity
         self._decision_interval_s = decision_interval_s
         self._quote_refresh_s = quote_refresh_s
         self._flatten_at_end = flatten_at_end
         self._drop_every_second_fill = bool(drop_every_second_fill)
+        self._max_creates_per_min = max_creates_per_min
+        self._max_cancels_per_min = max_cancels_per_min
         self._eligible_maker_fill_count = 0
         self._trades: list[Backtrade] = []
         self._funding_events: list = []
@@ -131,6 +320,8 @@ class Backtest:
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._mid_history: list[tuple] = []
         self._resting_orders: list[dict] = []
+        self._create_timestamps: list[float] = []
+        self._cancel_timestamps: list[float] = []
         self._strategy = None
         self._decision_log = open(decision_log_path, "a") if decision_log_path else None
 
@@ -151,6 +342,90 @@ class Backtest:
         self.add_snapshot(MarketSnapshot(
             venue="hyperliquid", coin=self.config.coin, ts=book.ts, mid=book.mid,
         ))
+
+    def ingest_book(self, book: BacktestBook) -> None:
+        """Feed a live/streamed order book snapshot into decision state."""
+        self._current_book = book
+        self.ingest_snapshot(MarketSnapshot(
+            venue=getattr(self.config, "exchange", "hyperliquid"),
+            coin=self.config.coin,
+            ts=book.ts,
+            mid=book.mid,
+        ))
+
+    def ingest_snapshot(self, snapshot: MarketSnapshot) -> None:
+        """Feed a live/streamed mid snapshot into mid_history and markout."""
+        self._mid_history.append((snapshot.ts, snapshot.mid))
+        if len(self._mid_history) > MID_HISTORY_LEN * 2:
+            self._mid_history = self._mid_history[-MID_HISTORY_LEN:]
+        markout = getattr(self._strategy, "markout", None)
+        if markout is not None:
+            markout.on_mid(snapshot.ts, snapshot.mid)
+
+    def ingest_fill(self, ts: float, side: str, price: float, size: float) -> None:
+        """Feed an own fill ('buy' or 'sell') into markout tracking."""
+        markout = getattr(self._strategy, "markout", None)
+        if markout is not None:
+            markout.on_fill(ts, side, price, size)
+
+    def step_decision(
+        self,
+        ts: float,
+        mid: float,
+        *,
+        position: float | None = None,
+        equity: float | None = None,
+        resting_orders: Sequence[Mapping[str, Any]] | None = None,
+        last_quote_ts: float = -float("inf"),
+        quote_refresh_s: float | None = None,
+        create_timestamps: Sequence[float] | None = None,
+        cancel_timestamps: Sequence[float] | None = None,
+    ) -> DecisionStepResult:
+        """Execute one strategy decision and order-plan step."""
+        if position is not None:
+            self._inventory.position = position
+        if equity is not None:
+            self._equity = equity
+        if not self._strategy or len(self._mid_history) <= 2:
+            return DecisionStepResult(intent=None, plan=None, decision=None, urgency=None)
+
+        intent = self._strategy(
+            self.config, self._inventory, self._equity, self._mid_history, ts, mid,
+        )
+        regime = getattr(self._strategy, "last_regime", None)
+        risk = getattr(self._strategy, "risk", None)
+        gate = getattr(risk, "last_regime_gate", None)
+        decision = getattr(self._strategy, "last_decision", None)
+        urgency = getattr(self._strategy, "last_urgency", None)
+        reason = getattr(risk, "last_reason", None)
+        plan: QuotePlan | None = None
+        if intent and intent.quote:
+            refresh_s = quote_refresh_s or self._quote_refresh_s or self._decision_interval_s or 1.0
+            plan = plan_quote_orders(
+                intent,
+                self.config,
+                mid=mid,
+                ts=ts,
+                last_market_ts=self._mid_history[-1][0],
+                best_bid=self._current_book.bids[0][0] if self._current_book else None,
+                best_ask=self._current_book.asks[0][0] if self._current_book else None,
+                resting_orders=self._resting_orders if resting_orders is None else resting_orders,
+                last_quote_ts=last_quote_ts,
+                quote_refresh_s=refresh_s,
+                max_creates_per_min=self._max_creates_per_min,
+                max_cancels_per_min=self._max_cancels_per_min,
+                create_timestamps=self._create_timestamps if create_timestamps is None else create_timestamps,
+                cancel_timestamps=self._cancel_timestamps if cancel_timestamps is None else cancel_timestamps,
+            )
+        return DecisionStepResult(
+            intent=intent,
+            plan=plan,
+            decision=decision,
+            urgency=urgency,
+            regime=regime,
+            regime_gate=gate,
+            reason=reason,
+        )
 
     def _visible_queue(self, side: str, price: float) -> float | None:
         if self._current_book is None:
@@ -329,11 +604,13 @@ class Backtest:
             if t - last_decision_ts >= decision_interval_s:
                 last_decision_ts = t
                 if self._strategy and len(self._mid_history) > 2:
-                    intent = self._strategy(self.config, self._inventory, self._equity,
-                                           self._mid_history, t, mid)
-                    regime = getattr(self._strategy, "last_regime", None)
-                    gate = getattr(getattr(self._strategy, "risk", None), "last_regime_gate", None)
-                    decision = getattr(self._strategy, "last_decision", None)
+                    step = self.step_decision(
+                        t, mid, last_quote_ts=last_quote_ts, quote_refresh_s=quote_refresh_s,
+                    )
+                    intent = step.intent
+                    regime = step.regime
+                    gate = step.regime_gate
+                    decision = step.decision
                     self._log_decision(BacktestDecisionRecord(
                         source="backtest",
                         ts=t,
@@ -342,7 +619,7 @@ class Backtest:
                         equity=self._equity,
                         intent=intent,
                         decision=decision.value if decision else None,
-                        urgency=getattr(self._strategy, "last_urgency", None),
+                        urgency=step.urgency,
                         regime=(
                             f"hl={regime.half_life:.0f},h={regime.hurst:.2f}"
                             if regime else None
@@ -358,63 +635,35 @@ class Backtest:
                         regime_sample_interval_s=regime.sample_interval_s if regime else None,
                         regime_history_span_s=regime.history_span_s if regime else None,
                     ))
-                    if intent and intent.quote:
-                        desired = [
-                            (side, getattr(intent.quote, f"{side}_price"),
-                             getattr(intent.quote, f"{side}_size"))
-                            for side in ("bid", "ask")
-                            if getattr(intent.quote, f"{side}_price") is not None
-                            and getattr(intent.quote, f"{side}_size") > 0
-                        ]
-                        if self._current_book:
-                            buffer = self.config.quote_post_only_buffer_bps / 1e4
-                            desired = [(side, min(price, self._current_book.bids[0][0] * (1 - buffer))
-                                        if side == "bid" else max(price, self._current_book.asks[0][0] * (1 + buffer)), size)
-                                       for side, price, size in desired]
-                        if self.config.price_tick is not None:
-                            rounded = []
-                            for side, price, size in desired:
-                                snapped = _quote_price(price, size, self.config.price_tick, round_up=(side == "ask"))
-                                if snapped is not None:
-                                    rounded.append((side, snapped, size))
-                            desired = rounded
-                        desired = [(side, price, size) for side, price, size in desired
-                                   if price * size >= self.config.min_quote_notional]
-                        if (self.config.max_market_data_age_s is not None
-                                and t - self._mid_history[-1][0] > self.config.max_market_data_age_s):
-                            desired = []
-                        desired_by_side = {side: (price, size) for side, price, size in desired}
-                        needs_refresh = len(self._resting_orders) != len(desired)
-                        for order in self._resting_orders:
-                            wanted = desired_by_side.get(order["side"])
-                            needs_refresh |= wanted is None or (wanted is not None and (
-                                order["size"] > wanted[1] + 1e-12 or quote_refresh_reason(
-                                    side="buy" if order["side"] == "bid" else "sell",
-                                    price=order["price"], desired_price=wanted[0], mid=mid,
-                                    age_s=t - last_quote_ts, max_age_s=quote_refresh_s,
-                                    reprice_bps=self.config.quote_reprice_bps,
-                                    min_edge_bps=self.config.maker_fee_bps + self.config.min_edge_bps,
-                                ) is not None))
-                        if needs_refresh:
+                    if step.plan is not None:
+                        plan = step.plan
+                        if plan.cancel_resting:
                             for order in self._resting_orders:
-                                order.setdefault("cancel_at", t + self.config.cancel_latency_s)
-                            self._resting_orders = [o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))]
-                        if not self._resting_orders:
+                                if "cancel_at" not in order:
+                                    order["cancel_at"] = t + self.config.cancel_latency_s
+                                    self._cancel_timestamps.append(t)
+                            self._resting_orders = [
+                                o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))
+                            ]
+                        if not self._resting_orders and not plan.deferred_by_rate_budget:
                             last_quote_ts = t
-                            for side, price, size in desired:
+                            for planned in plan.desired:
+                                self._create_timestamps.append(t)
                                 self._resting_orders.append(
                                     {
-                                        "side": side,
-                                        "price": price,
-                                        "size": size,
-                                        "queue_ahead": self._visible_queue(side, price),
+                                        "side": planned.side,
+                                        "price": planned.price,
+                                        "size": planned.size,
+                                        "queue_ahead": self._visible_queue(planned.side, planned.price),
                                         "active_at": t + self.config.place_latency_s,
-                                        "reduce_only": ((intent.current_inventory or 0) > 0 and side == "ask")
-                                                       or ((intent.current_inventory or 0) < 0 and side == "bid"),
-                                    })
+                                        "reduce_only": planned.reduce_only,
+                                    }
+                                )
                     elif intent:
                         for order in self._resting_orders:
-                            order.setdefault("cancel_at", t + self.config.cancel_latency_s)
+                            if "cancel_at" not in order:
+                                order["cancel_at"] = t + self.config.cancel_latency_s
+                                self._cancel_timestamps.append(t)
                         self._resting_orders = [o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))]
                         if not self._resting_orders:
                             self._execute_close(t, mid, intent)

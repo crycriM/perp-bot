@@ -117,6 +117,8 @@ async def replay_candidate(
     funding: list | None = None,
     flatten_at_end: bool = True,
     drop_every_second_fill: bool = False,
+    max_creates_per_min: int | None = None,
+    max_cancels_per_min: int | None = None,
 ) -> dict:
     if not data.books:
         raise ValueError(f"no L2 books available for {coin}")
@@ -137,6 +139,8 @@ async def replay_candidate(
         quote_refresh_s=quote_refresh_s,
         flatten_at_end=flatten_at_end,
         drop_every_second_fill=drop_every_second_fill,
+        max_creates_per_min=max_creates_per_min,
+        max_cancels_per_min=max_cancels_per_min,
     )
     backtest.set_strategy(Strategy(config))
     for book in data.books:
