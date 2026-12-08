@@ -284,3 +284,118 @@ def test_soak_compare_diagnostics_latencies_rejects_429_and_liquidations(tmp_pat
     assert diag["post_only_rejects"] == 1
     assert diag["rate_limit_429s"] == 1
     assert diag["liquidation_fill_share"] == pytest.approx(0.5)
+
+
+def test_h8_soak_risk_config_matches_select_lighter_defaults():
+    from perp_bot.lob_calibration import soak_risk_config
+
+    expected = RiskConfig(gate=GateConfig(regime_stop=False), toxic_markout_bps=-1)
+    expected.max_drawdown_pct = 1.0
+    assert soak_risk_config() == expected
+
+
+def test_h7_soak_compare_replays_each_utc_day_separately_and_loads_one_day_at_a_time(tmp_path, monkeypatch):
+    import soak_compare
+    from soak_compare import compare_soak, load_and_sanitize_tape
+
+    day1_start = 1700006400  # 2023-11-15T00:00:00Z
+    day2_start = day1_start + 86400  # 2023-11-16T00:00:00Z
+
+    events = []
+    # Day 1: 2 hours, ends with a bid fill at 2001.0 (resting long 0.01 -> flattened at end of Day 1!)
+    # Day 2: 2 hours, starts flat in a fresh Backtest
+    tid = 5000
+    for day_start in (day1_start, day2_start):
+        for offset in range(0, 7200, 60):
+            t_s = day_start + offset
+            events.append({
+                "channel": "l2Book",
+                "data": {
+                    "coin": "ETH",
+                    "time": t_s * 1000,
+                    "levels": [[{"px": "1999.5", "sz": "1.0"}], [{"px": "2000.5", "sz": "1.0"}]],
+                },
+            })
+            if offset == 600:
+                tid += 1
+                events.append({
+                    "channel": "trades",
+                    "data": [{"coin": "ETH", "side": "A", "px": 1997.0, "sz": 0.05, "time": t_s * 1000 + 1000, "tid": tid}],
+                })
+            elif offset == 1200:
+                tid += 1
+                events.append({
+                    "channel": "trades",
+                    "data": [{"coin": "ETH", "side": "B", "px": 2003.0, "sz": 0.05, "time": t_s * 1000 + 1000, "tid": tid}],
+                })
+            elif offset == 3600:
+                # Extra bid fill on day 1 & day 2 that remains open at end of each day
+                tid += 1
+                events.append({
+                    "channel": "trades",
+                    "data": [{"coin": "ETH", "side": "A", "px": 1997.0, "sz": 0.05, "time": t_s * 1000 + 1000, "tid": tid}],
+                })
+
+    tape_dir = tmp_path / "tape_2day"
+    _write_gz_events(tape_dir / "events.jsonl.gz", events)
+
+    # Loading only day 1 returns ONLY day 1 books/trades (one day in memory at a time)
+    d1_tape = load_and_sanitize_tape(tape_dir, "ETH", fills=[], lifecycle=[], utc_day="2023-11-15")
+    assert len(d1_tape.replay.books) == 120
+    assert all(day1_start <= b.ts < day2_start for b in d1_tape.replay.books)
+
+    cfg_dict = {
+        "coin": "ETH",
+        "market_id": 0,
+        "exchange": "lighter",
+        "start_equity": 300.0,
+        "leverage": 4,
+        "tick_s": 60.0,
+        "decision_interval_s": 60.0,
+        "quote_refresh_s": 120.0,
+        "quote_size": 0.01,
+        "price_tick": 0.01,
+        "size_step": 0.0001,
+        "min_quote_notional": 10.0,
+        "max_position_multiple": 5.0,
+        "max_creates_per_min": 36,
+        "max_cancels_per_min": 36,
+        "place_latency_s": 0.0,
+        "cancel_latency_s": 0.0,
+        "policy": {
+            "pricing_model": "fixed",
+            "gamma": 0.02,
+            "kappa": 0.5,
+            "fixed_half_spread_bps": 10.0,
+            "maker_fee_bps": 0.0,
+            "taker_fee_bps": 0.0,
+            "min_edge_bps": 3.0,
+            "quote_reprice_bps": 2.0,
+            "quote_post_only_buffer_bps": 1.0,
+            "max_market_data_age_s": 120.0,
+        },
+        "risk": {"max_drawdown_pct": 1.0, "toxic_markout_bps": -1.0, "regime_stop": False},
+    }
+
+    run_dir = tmp_path / "run_2day"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+    _write_jsonl(run_dir / "fills.jsonl", [])
+    _write_jsonl(run_dir / "lifecycle.jsonl", [])
+
+    replay_calls = []
+    orig_replay = soak_compare._run_harness_replay
+
+    def _spy_replay(replay_data, cfg, funding=()):
+        replay_calls.append((replay_data.books[0].ts, replay_data.books[-1].ts))
+        return orig_replay(replay_data, cfg, funding=funding)
+
+    monkeypatch.setattr(soak_compare, "_run_harness_replay", _spy_replay)
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "out_2day")
+
+    # Must have replayed Day 1 and Day 2 as two separate fresh Backtest runs
+    assert len(replay_calls) == 2
+    assert replay_calls[0][1] < day2_start
+    assert replay_calls[1][0] >= day2_start
+    assert len(report["days"]) == 2
+    assert [d["utc_day"] for d in report["days"]] == ["2023-11-15", "2023-11-16"]
