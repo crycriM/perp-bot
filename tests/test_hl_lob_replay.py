@@ -149,3 +149,36 @@ def test_lob_queue_accumulates_trades_until_live_quote_refresh():
 
     assert bt.metrics()["n_fills"] == 1
     assert bt._fills[0].size == pytest.approx(5.0)
+
+
+def test_load_lob_capture_loads_liquidation_trades_and_drops_nonpositive_trades(tmp_path):
+    path = tmp_path / "events.jsonl"
+    book = lambda ts: {
+        "channel": "l2Book",
+        "data": {
+            "coin": "ETH",
+            "time": ts,
+            "levels": [[{"px": "2000", "sz": "1"}], [{"px": "2001", "sz": "1"}]],
+        },
+    }
+    _write_events(path, [
+        book(1000),
+        {
+            "channel": "trades",
+            "data": [
+                {"coin": "ETH", "side": "B", "px": 2001.0, "sz": 0.5, "time": 1100, "tid": 1, "liquidation": True},
+                {"coin": "ETH", "side": "A", "px": 0.0, "sz": 0.5, "time": 1200, "tid": 2},
+                {"coin": "ETH", "side": "A", "px": 2000.0, "sz": 0.0, "time": 1300, "tid": 3},
+                {"coin": "ETH", "side": "A", "px": -1.0, "sz": 0.5, "time": 1400, "tid": 4},
+                {"coin": "ETH", "side": "B", "px": 2000.5, "sz": -0.2, "time": 1500, "tid": 5},
+                {"coin": "ETH", "side": "A", "px": 2000.0, "sz": 0.25, "time": 1600, "tid": 6},
+            ],
+        },
+        book(2000),
+    ])
+
+    replay = load_lob_capture(path, "ETH")
+    assert [(t.ts, t.side, t.price, t.size) for t in replay.trades] == [
+        (1.1, "buy", 2001.0, 0.5),
+        (1.6, "sell", 2000.0, 0.25),
+    ]

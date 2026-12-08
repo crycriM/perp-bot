@@ -414,3 +414,47 @@ def test_sigterm_closes_the_segment_cleanly(tmp_path, monkeypatch):
     assert (out / "summary.json").exists()
     with gzip.open(out / "events.jsonl.gz", "rt") as stream:
         stream.read()  # raises EOFError if the gzip stream was not closed
+
+
+def test_ws_trades_captures_liquidation_trades_deduped_and_tagged():
+    seen: set = set()
+    msg = {
+        "type": "update/trade",
+        "channel": "trade:0",
+        "trades": [
+            {"trade_id": 100, "market_id": 0, "size": "0.1", "price": "2000.0", "timestamp": 1000, "is_maker_ask": False},
+        ],
+        "liquidation_trades": [
+            {"trade_id": 100, "market_id": 0, "size": "0.1", "price": "2000.0", "timestamp": 1000, "is_maker_ask": False},
+            {"trade_id": 101, "market_id": 0, "size": "0.2", "price": "1999.0", "timestamp": 1005, "is_maker_ask": True},
+        ],
+    }
+    events = ws_trades_to_events(msg, seen)
+    assert [(e["tid"], e.get("liquidation")) for e in events] == [
+        (100, None),
+        (101, True),
+    ]
+    assert ws_trades_to_events(msg, seen) == []
+
+
+def test_market_mux_respects_book_depth_and_liquidation_trades():
+    mux = MarketMux("ETH", book_depth=2)
+    book = BookState()
+    msg = _msg(
+        "subscribed",
+        bids=[("100", "1"), ("99", "1"), ("98", "1")],
+        asks=[("101", "1"), ("102", "1"), ("103", "1")],
+        nonce=1,
+    )
+    ev = mux.book_event(book, parse_order_book_message(msg))
+    assert len(ev["data"]["levels"][0]) == 2
+    assert len(ev["data"]["levels"][1]) == 2
+
+    trade_ev = mux.trade_event(
+        [{"trade_id": 1, "market_id": 0, "size": "0.5", "price": "100", "timestamp": 1000, "is_maker_ask": True}],
+        liquidation_trades=[
+            {"trade_id": 1, "market_id": 0, "size": "0.5", "price": "100", "timestamp": 1000, "is_maker_ask": True},
+            {"trade_id": 2, "market_id": 0, "size": "0.3", "price": "99", "timestamp": 1001, "is_maker_ask": False},
+        ],
+    )
+    assert [(t["tid"], t.get("liquidation")) for t in trade_ev["data"]] == [(1, None), (2, True)]
