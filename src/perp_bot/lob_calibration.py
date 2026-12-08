@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 
 from mm_core.inventory import Caps
+from mm_core.regime import GateConfig
+from mm_core.risk_policy import RiskConfig
 
 from perp_bot.backtest import (
     GATE_MAX_DRAWDOWN,
@@ -22,6 +24,15 @@ from perp_bot.hl_lob import LobReplayData
 FIXED_GRID_BPS = (3, 4, 6, 8, 12)
 GLFT_GAMMAS = (0.005, 0.02, 0.1, 0.5)
 GLFT_ARRIVAL_FACTORS = (0.1, 0.25, 1)
+
+
+def soak_risk_config() -> RiskConfig:
+    """Return select_lighter's RiskConfig defaults with max_drawdown_pct=1.0."""
+    return RiskConfig(
+        gate=GateConfig(regime_stop=False),
+        toxic_markout_bps=-1,
+        max_drawdown_pct=1.0,
+    )
 
 
 def compute_min_edge_bps(

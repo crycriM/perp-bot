@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""WP-A5: Compare a live Lighter soak run against an exact sanitized replay."""
+"""WP-A5: Compare a live Lighter soak run against an exact sanitized replay (one UTC day at a time)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import bisect
 import csv
+import gc
 import gzip
 import json
 import math
@@ -19,12 +20,11 @@ from typing import Any, Sequence
 from mm_core.contracts import MarketSnapshot
 from mm_core.inventory import Caps
 from mm_core.pnl import Fill, PnLLedger
-from mm_core.regime import GateConfig
-from mm_core.risk_policy import RiskConfig
 
 from perp_bot.backtest import Backtest, BacktestBook, Backtrade, Strategy
 from perp_bot.config import PerpPairConfig
 from perp_bot.hl_lob import LobReplayData
+from perp_bot.lob_calibration import soak_risk_config
 
 EQUIVALENCE_BAND_BPS = 1.0
 FILL_RATIO_BOUNDS = (0.8, 1.25)
@@ -81,6 +81,57 @@ def _normalize_fill_side(side: str) -> str:
     raise ValueError(f"unknown side {side!r}")
 
 
+def _utc_day_str(ts_s: float) -> str:
+    return datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _utc_day_bounds(utc_day: str) -> tuple[float, float]:
+    dt = datetime.strptime(utc_day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    start = dt.timestamp()
+    return start, start + 86400.0
+
+
+def _tape_files(tape_dir: Path) -> list[Path]:
+    files = sorted(
+        p for p in tape_dir.rglob("events.jsonl*")
+        if p.is_file() and (p.name == "events.jsonl" or p.name == "events.jsonl.gz")
+    )
+    if not files:
+        raise FileNotFoundError(f"no events.jsonl* files found in {tape_dir}")
+    return files
+
+
+def discover_tape_days(tape_dir: Path, coin: str) -> dict[str, list[Path]]:
+    """Stream tape files in O(1) memory to map each UTC day to files containing books for it."""
+    coin = coin.upper()
+    day_files: dict[str, list[Path]] = {}
+    for path in _tape_files(tape_dir):
+        seen_in_file: set[str] = set()
+        opener = gzip.open if path.suffix == ".gz" else Path.open
+        with opener(path, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                if record.get("channel") != "l2Book":
+                    continue
+                data = record.get("data")
+                if not isinstance(data, dict) or data.get("coin") != coin:
+                    continue
+                levels = data.get("levels", [])
+                if len(levels) != 2 or not levels[0] or not levels[1]:
+                    continue
+                exchange_ts = float(data["time"]) / 1000.0
+                received = record.get("received_at_ms")
+                book_ts = max(exchange_ts, float(received) / 1000.0) if received else exchange_ts
+                day = _utc_day_str(book_ts)
+                if day not in seen_in_file:
+                    seen_in_file.add(day)
+                    day_files.setdefault(day, []).append(path)
+    return dict(sorted(day_files.items()))
+
+
 def _build_resting_intervals(
     lifecycle: Sequence[dict[str, Any]],
     fills: Sequence[dict[str, Any]],
@@ -121,7 +172,6 @@ def _build_resting_intervals(
                 )
             )
     for cid_key, rec in active.items():
-        # If never cancel-confirmed, end at full fill time if filled completely, else inf.
         end_ts = float("inf")
         cum = 0.0
         for fill_ts, fill_sz in sorted(filled_by_cid.get(cid_key, [])):
@@ -169,20 +219,21 @@ def load_and_sanitize_tape(
     *,
     fills: Sequence[dict[str, Any]],
     lifecycle: Sequence[dict[str, Any]],
+    utc_day: str | None = None,
+    files: Sequence[Path] | None = None,
 ) -> SanitizedTape:
-    """Load capture tape, drop our own trade_ids, and subtract our resting sizes."""
+    """Load capture tape (optionally filtered to one UTC day), drop own trades, subtract resting sizes."""
     coin = coin.upper()
-    files = sorted(
-        p for p in tape_dir.rglob("events.jsonl*")
-        if p.is_file() and (p.name == "events.jsonl" or p.name == "events.jsonl.gz")
-    )
-    if not files:
-        raise FileNotFoundError(f"no events.jsonl* files found in {tape_dir}")
+    tape_paths = list(files) if files is not None else _tape_files(tape_dir)
+    day_bounds = _utc_day_bounds(utc_day) if utc_day is not None else None
 
     own_trade_ids = {
         str(f["trade_id"]) for f in fills if f.get("trade_id") is not None
     }
     intervals = _build_resting_intervals(lifecycle, fills)
+    if day_bounds is not None:
+        d_start, d_end = day_bounds
+        intervals = [iv for iv in intervals if iv.end_ts >= d_start and iv.start_ts < d_end]
 
     books: list[BacktestBook] = []
     trades_by_id: dict[Any, Backtrade] = {}
@@ -190,7 +241,7 @@ def load_and_sanitize_tape(
     removed_own_trades = 0
     adjusted_snapshots = 0
 
-    for path in files:
+    for path in tape_paths:
         opener = gzip.open if path.suffix == ".gz" else Path.open
         with opener(path, "rt", encoding="utf-8") as stream:
             for line in stream:
@@ -207,6 +258,8 @@ def load_and_sanitize_tape(
                     exchange_ts = float(data["time"]) / 1000.0
                     received = record.get("received_at_ms")
                     book_ts = max(exchange_ts, float(received) / 1000.0) if received else exchange_ts
+                    if day_bounds is not None and not (day_bounds[0] <= book_ts < day_bounds[1]):
+                        continue
                     bids = tuple((float(lv["px"]), float(lv["sz"])) for lv in levels[0])
                     asks = tuple((float(lv["px"]), float(lv["sz"])) for lv in levels[1])
                     if (
@@ -243,6 +296,9 @@ def load_and_sanitize_tape(
                     for row in data:
                         if row.get("coin") != coin or row.get("side") not in {"A", "B"}:
                             continue
+                        trade_ts = float(row["time"]) / 1000.0
+                        if day_bounds is not None and not (day_bounds[0] <= trade_ts < day_bounds[1]):
+                            continue
                         price = float(row["px"])
                         size = float(row["sz"])
                         if not (math.isfinite(price) and math.isfinite(size)) or price <= 0 or size <= 0:
@@ -254,7 +310,7 @@ def load_and_sanitize_tape(
                         if row.get("liquidation") is True and key is not None:
                             liquidation_trade_ids.add(key)
                         trade = Backtrade(
-                            ts=float(row["time"]) / 1000.0,
+                            ts=trade_ts,
                             side="buy" if row["side"] == "B" else "sell",
                             price=price,
                             size=size,
@@ -300,20 +356,6 @@ def _run_harness_replay(
     max_mult = float(cfg_dict.get("max_position_multiple", 5.0))
     max_pos = quote_size * max_mult
     policy = dict(cfg_dict.get("policy") or {})
-    risk_dict = dict(cfg_dict.get("risk") or {})
-    risk = RiskConfig(
-        max_drawdown_pct=1.0,
-        gap_bps=float(risk_dict.get("gap_bps", 100.0)),
-        gap_window_s=float(risk_dict.get("gap_window_s", 10.0)),
-        toxic_markout_bps=(
-            float(risk_dict["toxic_markout_bps"])
-            if risk_dict.get("toxic_markout_bps") is not None
-            else None
-        ),
-        margin_health_soft=float(risk_dict.get("margin_health_soft", 0.20)),
-        margin_health_hard=float(risk_dict.get("margin_health_hard", 0.10)),
-        gate=GateConfig(regime_stop=bool(risk_dict.get("regime_stop", False))),
-    )
     config = PerpPairConfig(
         coin=coin,
         exchange=str(cfg_dict.get("exchange", "lighter")),
@@ -325,7 +367,7 @@ def _run_harness_replay(
         place_latency_s=float(cfg_dict.get("place_latency_s", 0.0)),
         cancel_latency_s=float(cfg_dict.get("cancel_latency_s", 0.0)),
         caps=Caps(max_position=max_pos, critical_position=max_pos * 2.0),
-        risk=risk,
+        risk=soak_risk_config(),
         **policy,
     )
     tick_s = float(cfg_dict.get("tick_s", 0.25))
@@ -598,15 +640,13 @@ def compute_lifecycle_diagnostics(
     }
 
 
-def _matched_fill_share(
+def _matched_fill_count(
     live_fills: Sequence[Fill],
     replay_fills: Sequence[Fill],
     *,
     price_tick: float | None,
     window_s: float = MATCH_WINDOW_S,
-) -> float:
-    if not live_fills:
-        return 1.0 if not replay_fills else 0.0
+) -> int:
     used_replay: set[int] = set()
     matched = 0
     for lf in live_fills:
@@ -618,7 +658,7 @@ def _matched_fill_share(
                 used_replay.add(idx)
                 matched += 1
                 break
-    return matched / len(live_fills)
+    return matched
 
 
 def _format_markdown_report(report: dict[str, Any]) -> str:
@@ -679,12 +719,13 @@ def compare_soak(
     raw_fills = _read_jsonl(fills_path)
 
     coin = str(cfg_dict["coin"]).upper()
-    sanitized = load_and_sanitize_tape(tape_dir, coin, fills=raw_fills, lifecycle=lifecycle)
-    if not sanitized.replay.books:
+    day_files = discover_tape_days(tape_dir, coin)
+    if not day_files:
         raise ValueError(f"no L2 books in tape {tape_dir} for {coin}")
 
     funding = _load_funding_csv(funding_csv)
-    replay_metrics, replay_maker_fills = _run_harness_replay(sanitized.replay, cfg_dict, funding=funding)
+    venue = str(cfg_dict.get("exchange", "lighter"))
+    price_tick = float(cfg_dict["price_tick"]) if cfg_dict.get("price_tick") is not None else None
 
     live_maker_fills = sorted(
         [
@@ -703,55 +744,93 @@ def compare_soak(
         key=lambda f: f.ts,
     )
 
-    h_start = int(sanitized.replay.books[0].ts // 3600)
-    h_end = int(sanitized.replay.books[-1].ts // 3600)
-    hours = list(range(h_start, h_end + 1))
-
-    venue = str(cfg_dict.get("exchange", "lighter"))
-    live_hourly = _hourly_series(
-        live_maker_fills, sanitized.replay.books, funding, venue=venue, coin=coin, hours=hours,
-    )
-    replay_hourly = _hourly_series(
-        replay_maker_fills, sanitized.replay.books, funding, venue=venue, coin=coin, hours=hours,
-    )
-
-    hourly_rows = []
+    day_summaries: list[dict[str, Any]] = []
+    hourly_rows: list[dict[str, Any]] = []
     edge_diffs: list[float] = []
     mo_diffs: list[float] = []
-    for hr in hours:
-        lh = live_hourly[hr]
-        rh = replay_hourly[hr]
-        hourly_rows.append({"utc_hour": lh["utc_hour"], "live": lh, "replay": rh})
-        if lh["fills"] > 0 or rh["fills"] > 0:
-            edge_diffs.append(lh["net_edge_bps"] - rh["net_edge_bps"])
-        if lh["markout_30s_bps"] is not None and rh["markout_30s_bps"] is not None:
-            mo_diffs.append(lh["markout_30s_bps"] - rh["markout_30s_bps"])
+    liquidation_trade_ids: set[Any] = set()
+    removed_own_trades = 0
+    adjusted_book_snapshots = 0
+    total_live_fills = 0
+    total_replay_fills = 0
+    matched_fills_total = 0
+
+    for utc_day, files in day_files.items():
+        sanitized = load_and_sanitize_tape(
+            tape_dir, coin, fills=raw_fills, lifecycle=lifecycle, utc_day=utc_day, files=files,
+        )
+        if not sanitized.replay.books:
+            continue
+        liquidation_trade_ids.update(sanitized.liquidation_trade_ids)
+        removed_own_trades += sanitized.removed_own_trades
+        adjusted_book_snapshots += sanitized.adjusted_book_snapshots
+
+        day_start, day_end = _utc_day_bounds(utc_day)
+        day_funding = [f for f in funding if day_start <= f["ts"] < day_end]
+        day_metrics, replay_maker_fills = _run_harness_replay(
+            sanitized.replay, cfg_dict, funding=day_funding,
+        )
+        day_live_fills = [f for f in live_maker_fills if day_start <= f.ts < day_end]
+
+        h_start = int(sanitized.replay.books[0].ts // 3600)
+        h_end = int(sanitized.replay.books[-1].ts // 3600)
+        hours = list(range(h_start, h_end + 1))
+
+        live_hourly = _hourly_series(
+            day_live_fills, sanitized.replay.books, day_funding, venue=venue, coin=coin, hours=hours,
+        )
+        replay_hourly = _hourly_series(
+            replay_maker_fills, sanitized.replay.books, day_funding, venue=venue, coin=coin, hours=hours,
+        )
+
+        for hr in hours:
+            lh = live_hourly[hr]
+            rh = replay_hourly[hr]
+            hourly_rows.append({"utc_hour": lh["utc_hour"], "live": lh, "replay": rh})
+            if lh["fills"] > 0 or rh["fills"] > 0:
+                edge_diffs.append(lh["net_edge_bps"] - rh["net_edge_bps"])
+            if lh["markout_30s_bps"] is not None and rh["markout_30s_bps"] is not None:
+                mo_diffs.append(lh["markout_30s_bps"] - rh["markout_30s_bps"])
+
+        matched_fills_total += _matched_fill_count(
+            day_live_fills, replay_maker_fills, price_tick=price_tick,
+        )
+        total_live_fills += len(day_live_fills)
+        total_replay_fills += len(replay_maker_fills)
+        day_summaries.append({
+            "utc_day": utc_day,
+            "live_fills": len(day_live_fills),
+            "replay_fills": len(replay_maker_fills),
+            "replay_metrics": day_metrics,
+        })
+        del sanitized, replay_maker_fills
+        gc.collect()
 
     eq = evaluate_equivalence(
         hourly_net_edge_diffs=edge_diffs,
         hourly_markout_diffs=mo_diffs,
-        live_fills_total=len(live_maker_fills),
-        replay_fills_total=len(replay_maker_fills),
+        live_fills_total=total_live_fills,
+        replay_fills_total=total_replay_fills,
         block_len=block_hours,
     )
     diag = compute_lifecycle_diagnostics(
-        lifecycle, raw_fills, liquidation_trade_ids=sanitized.liquidation_trade_ids,
+        lifecycle, raw_fills, liquidation_trade_ids=liquidation_trade_ids,
     )
-    diag["matched_fill_share"] = _matched_fill_share(
-        live_maker_fills,
-        replay_maker_fills,
-        price_tick=float(cfg_dict["price_tick"]) if cfg_dict.get("price_tick") is not None else None,
-    )
+    if total_live_fills > 0:
+        diag["matched_fill_share"] = matched_fills_total / total_live_fills
+    else:
+        diag["matched_fill_share"] = 1.0 if total_replay_fills == 0 else 0.0
 
     report = {
         "coin": coin,
         "tape_sanitization": {
-            "removed_own_trades": sanitized.removed_own_trades,
-            "adjusted_book_snapshots": sanitized.adjusted_book_snapshots,
+            "removed_own_trades": removed_own_trades,
+            "adjusted_book_snapshots": adjusted_book_snapshots,
         },
         "equivalence": eq,
         "diagnostics": diag,
-        "replay_metrics": replay_metrics,
+        "days": day_summaries,
+        "replay_metrics": day_summaries[-1]["replay_metrics"] if len(day_summaries) == 1 else None,
         "hourly": hourly_rows,
     }
 
