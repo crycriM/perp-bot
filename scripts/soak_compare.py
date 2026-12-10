@@ -30,6 +30,8 @@ EQUIVALENCE_BAND_BPS = 1.0
 FILL_RATIO_BOUNDS = (0.8, 1.25)
 DEFAULT_BOOTSTRAP_BLOCK_HOURS = 6
 DEFAULT_BOOTSTRAP_SAMPLES = 2000
+# Keep book levels within this distance of mid (quotes sit 4-8 bps out; ETH depth-200 tapes hold ~0.3% each side).
+DEFAULT_BOOK_TRIM_BPS = 15.0
 MATCH_WINDOW_S = 2.0
 
 
@@ -213,6 +215,23 @@ def _subtract_resting_from_levels(
     return tuple(out)
 
 
+def _iter_trade_times(paths: Sequence[Path], coin: str, day_bounds: tuple[float, float] | None):
+    for path in paths:
+        opener = gzip.open if path.suffix == ".gz" else Path.open
+        with opener(path, "rt", encoding="utf-8") as stream:
+            for line in stream:
+                if '"trades"' not in line:
+                    continue
+                record = json.loads(line)
+                if record.get("channel") != "trades" or not isinstance(record.get("data"), list):
+                    continue
+                for row in record["data"]:
+                    if row.get("coin") == coin and "time" in row:
+                        ts = float(row["time"]) / 1000.0
+                        if day_bounds is None or day_bounds[0] <= ts < day_bounds[1]:
+                            yield ts
+
+
 def load_and_sanitize_tape(
     tape_dir: Path,
     coin: str,
@@ -221,8 +240,15 @@ def load_and_sanitize_tape(
     lifecycle: Sequence[dict[str, Any]],
     utc_day: str | None = None,
     files: Sequence[Path] | None = None,
+    thin_tick_s: float | None = None,
+    trim_bps: float | None = None,
 ) -> SanitizedTape:
-    """Load capture tape (optionally filtered to one UTC day), drop own trades, subtract resting sizes."""
+    """Load capture tape (optionally filtered to one UTC day), drop own trades, subtract resting sizes.
+
+    Compaction (memory; a depth-200 ETH day is ~2.9 M books): ``trim_bps`` drops levels further than
+    that from the book's mid; ``thin_tick_s`` keeps only the latest book per (tick, gap between trades),
+    i.e. the last book of every tick and the last book before every trade.
+    """
     coin = coin.upper()
     tape_paths = list(files) if files is not None else _tape_files(tape_dir)
     day_bounds = _utc_day_bounds(utc_day) if utc_day is not None else None
@@ -240,6 +266,10 @@ def load_and_sanitize_tape(
     liquidation_trade_ids: set[Any] = set()
     removed_own_trades = 0
     adjusted_snapshots = 0
+    thin_books: dict[tuple[int, int], BacktestBook] = {}
+    trade_times: list[float] = []
+    if thin_tick_s is not None:
+        trade_times = sorted(_iter_trade_times(tape_paths, coin, day_bounds))
 
     for path in tape_paths:
         opener = gzip.open if path.suffix == ".gz" else Path.open
@@ -269,6 +299,11 @@ def load_and_sanitize_tape(
                         or list(asks) != sorted(asks)
                     ):
                         raise ValueError(f"invalid/crossed/unsorted book for {coin}")
+                    if trim_bps is not None:
+                        mid = 0.5 * (bids[0][0] + asks[0][0])
+                        lo, hi = mid * (1 - trim_bps / 1e4), mid * (1 + trim_bps / 1e4)
+                        bids = tuple(lv for lv in bids if lv[0] >= lo)
+                        asks = tuple(lv for lv in asks if lv[0] <= hi)
 
                     bid_subs: dict[float, float] = {}
                     ask_subs: dict[float, float] = {}
@@ -284,14 +319,19 @@ def load_and_sanitize_tape(
                         bids, asks = new_bids, new_asks
                     if not bids or not asks:
                         continue
-                    books.append(
-                        BacktestBook(
-                            ts=book_ts,
-                            bids=bids,
-                            asks=asks,
-                            exchange_ts=exchange_ts if received else None,
-                        )
+                    book = BacktestBook(
+                        ts=book_ts,
+                        bids=bids,
+                        asks=asks,
+                        exchange_ts=exchange_ts if received else None,
                     )
+                    if thin_tick_s is None:
+                        books.append(book)
+                    else:
+                        key = (int(book_ts // thin_tick_s), bisect.bisect_right(trade_times, book_ts))
+                        kept = thin_books.get(key)
+                        if kept is None or book_ts >= kept.ts:
+                            thin_books[key] = book
                 elif channel == "trades" and isinstance(data, list):
                     for row in data:
                         if row.get("coin") != coin or row.get("side") not in {"A", "B"}:
@@ -319,6 +359,9 @@ def load_and_sanitize_tape(
                             key if key is not None else (trade.ts, trade.side, trade.price, trade.size)
                         ] = trade
 
+    if thin_tick_s is not None:
+        books = list(thin_books.values())
+        del thin_books
     books.sort(key=lambda b: b.ts)
     if not books:
         return SanitizedTape(
@@ -758,6 +801,7 @@ def compare_soak(
     for utc_day, files in day_files.items():
         sanitized = load_and_sanitize_tape(
             tape_dir, coin, fills=raw_fills, lifecycle=lifecycle, utc_day=utc_day, files=files,
+            thin_tick_s=float(cfg_dict.get("tick_s", 0.25)), trim_bps=DEFAULT_BOOK_TRIM_BPS,
         )
         if not sanitized.replay.books:
             continue

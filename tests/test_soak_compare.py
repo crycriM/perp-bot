@@ -418,10 +418,16 @@ def test_sanitize_tape_compacts_books_per_tick_and_before_trades_and_trims_far_l
     assert len(full.replay.books) == 5 and len(full.replay.books[0].bids) == 3
 
     thin = load_and_sanitize_tape(tmp_path / "tape", "ETH", fills=[], lifecycle=[], thin_tick_s=0.25, trim_bps=15.0)
-    # last book before the trade (1.1), last of tick [1.0,1.25) (1.2), last of tick [1.25,1.5) (1.4)
-    assert [b.ts for b in thin.replay.books] == [1.1, 1.2, 1.4]
-    assert [b.ts for b in thin.replay.snapshots] == [1.1, 1.2, 1.4]
+    # Ticks follow the replay grid t0 + k*tick (t0 = first book 1.0): first book (1.0), last book
+    # at or before the trade (1.1), last of tick (1.0,1.25] (1.2), last of tick (1.25,1.5] (1.4)
+    assert [b.ts for b in thin.replay.books] == [1.0, 1.1, 1.2, 1.4]
+    assert [b.ts for b in thin.replay.snapshots] == [1.0, 1.1, 1.2, 1.4]
     # mid 2000: 15 bps = 3.0 -> 1996.0 / 2004.0 (20 bps) dropped, 1998.0 / 2002.0 (10 bps) kept
     assert thin.replay.books[0].bids == ((1999.0, 1.0), (1998.0, 1.0))
     assert thin.replay.books[0].asks == ((2001.0, 1.0), (2002.0, 1.0))
     assert len(thin.replay.trades) == 1
+    # a book at exactly the trade time is the book the trade sees -> kept
+    events.insert(2, book(1150, bid="1999.5"))
+    _write_gz_events(tmp_path / "tape2" / "events.jsonl.gz", events)
+    thin2 = load_and_sanitize_tape(tmp_path / "tape2", "ETH", fills=[], lifecycle=[], thin_tick_s=0.25, trim_bps=15.0)
+    assert [b.ts for b in thin2.replay.books] == [1.0, 1.15, 1.2, 1.4]
