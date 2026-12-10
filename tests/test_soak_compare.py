@@ -399,3 +399,29 @@ def test_h7_soak_compare_replays_each_utc_day_separately_and_loads_one_day_at_a_
     assert replay_calls[1][0] >= day2_start
     assert len(report["days"]) == 2
     assert [d["utc_day"] for d in report["days"]] == ["2023-11-15", "2023-11-16"]
+
+
+def test_sanitize_tape_compacts_books_per_tick_and_before_trades_and_trims_far_levels(tmp_path):
+    from soak_compare import load_and_sanitize_tape
+
+    def book(ms, bid="1999.0"):
+        return {"channel": "l2Book", "data": {"coin": "ETH", "time": ms, "levels": [
+            [{"px": bid, "sz": "1"}, {"px": "1998.0", "sz": "1"}, {"px": "1996.0", "sz": "1"}],
+            [{"px": "2001.0", "sz": "1"}, {"px": "2002.0", "sz": "1"}, {"px": "2004.0", "sz": "1"}],
+        ]}}
+
+    events = [book(1000), book(1100), book(1200), book(1300), book(1400),
+              {"channel": "trades", "data": [{"coin": "ETH", "side": "A", "px": 1999.0, "sz": 0.1, "time": 1150, "tid": 1}]}]
+    _write_gz_events(tmp_path / "tape" / "events.jsonl.gz", events)
+
+    full = load_and_sanitize_tape(tmp_path / "tape", "ETH", fills=[], lifecycle=[])
+    assert len(full.replay.books) == 5 and len(full.replay.books[0].bids) == 3
+
+    thin = load_and_sanitize_tape(tmp_path / "tape", "ETH", fills=[], lifecycle=[], thin_tick_s=0.25, trim_bps=15.0)
+    # last book before the trade (1.1), last of tick [1.0,1.25) (1.2), last of tick [1.25,1.5) (1.4)
+    assert [b.ts for b in thin.replay.books] == [1.1, 1.2, 1.4]
+    assert [b.ts for b in thin.replay.snapshots] == [1.1, 1.2, 1.4]
+    # mid 2000: 15 bps = 3.0 -> 1996.0 / 2004.0 (20 bps) dropped, 1998.0 / 2002.0 (10 bps) kept
+    assert thin.replay.books[0].bids == ((1999.0, 1.0), (1998.0, 1.0))
+    assert thin.replay.books[0].asks == ((2001.0, 1.0), (2002.0, 1.0))
+    assert len(thin.replay.trades) == 1
