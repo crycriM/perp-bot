@@ -12,6 +12,7 @@ import gzip
 import json
 import math
 import random
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -215,21 +216,43 @@ def _subtract_resting_from_levels(
     return tuple(out)
 
 
-def _iter_trade_times(paths: Sequence[Path], coin: str, day_bounds: tuple[float, float] | None):
+_RE_RECEIVED = re.compile(r'"received_at_ms":\s*(\d+)')
+_RE_TIME = re.compile(r'"time":\s*(\d+)')
+
+
+def _scan_tape_index(
+    paths: Sequence[Path], coin: str, day_bounds: tuple[float, float] | None,
+) -> tuple[list[float], float | None]:
+    """Cheap first pass: sorted trade times and the first book ts (the replay grid origin t0)."""
+    in_day = (lambda ts: True) if day_bounds is None else (lambda ts: day_bounds[0] <= ts < day_bounds[1])
+    trade_times: list[float] = []
+    first_book: float | None = None
+    coin_tag = f'"coin":"{coin}"'
     for path in paths:
         opener = gzip.open if path.suffix == ".gz" else Path.open
         with opener(path, "rt", encoding="utf-8") as stream:
             for line in stream:
-                if '"trades"' not in line:
-                    continue
-                record = json.loads(line)
-                if record.get("channel") != "trades" or not isinstance(record.get("data"), list):
-                    continue
-                for row in record["data"]:
-                    if row.get("coin") == coin and "time" in row:
-                        ts = float(row["time"]) / 1000.0
-                        if day_bounds is None or day_bounds[0] <= ts < day_bounds[1]:
-                            yield ts
+                if '"l2Book"' in line[:200]:
+                    head = line[:300]
+                    if coin_tag not in head.replace(" ", ""):
+                        continue
+                    tm, rx = _RE_TIME.search(head), _RE_RECEIVED.search(head)
+                    if tm is None:
+                        continue
+                    ts = max(float(tm.group(1)), float(rx.group(1)) if rx else 0.0) / 1000.0
+                    if in_day(ts) and (first_book is None or ts < first_book):
+                        first_book = ts
+                elif '"trades"' in line:
+                    record = json.loads(line)
+                    if record.get("channel") != "trades" or not isinstance(record.get("data"), list):
+                        continue
+                    for row in record["data"]:
+                        if row.get("coin") == coin and "time" in row:
+                            ts = float(row["time"]) / 1000.0
+                            if in_day(ts):
+                                trade_times.append(ts)
+    trade_times.sort()
+    return trade_times, first_book
 
 
 def load_and_sanitize_tape(
@@ -268,8 +291,10 @@ def load_and_sanitize_tape(
     adjusted_snapshots = 0
     thin_books: dict[tuple[int, int], BacktestBook] = {}
     trade_times: list[float] = []
+    grid_t0 = 0.0
     if thin_tick_s is not None:
-        trade_times = sorted(_iter_trade_times(tape_paths, coin, day_bounds))
+        trade_times, first_book = _scan_tape_index(tape_paths, coin, day_bounds)
+        grid_t0 = first_book or 0.0
 
     for path in tape_paths:
         opener = gzip.open if path.suffix == ".gz" else Path.open
@@ -328,7 +353,11 @@ def load_and_sanitize_tape(
                     if thin_tick_s is None:
                         books.append(book)
                     else:
-                        key = (int(book_ts // thin_tick_s), bisect.bisect_right(trade_times, book_ts))
+                        # Backtest decides at t0 + k*tick on the last book <= t; a trade sees the last book <= its ts.
+                        key = (
+                            math.ceil((book_ts - grid_t0) / thin_tick_s - 1e-9),
+                            bisect.bisect_left(trade_times, book_ts),
+                        )
                         kept = thin_books.get(key)
                         if kept is None or book_ts >= kept.ts:
                             thin_books[key] = book
