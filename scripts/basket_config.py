@@ -1,29 +1,51 @@
 """
-Basket configuration for market-neutral ETH/SOL perp MM on Hyperliquid.
+Configuration helpers for ETH/SOL perp MM on Hyperliquid.
 
-Calibrated parameters from 30-day backtest (15m candles, 2026-07-31 to 2026-08-31):
-- ETH: gamma=4.0, kappa=0.5, max_position=1.0, target_inventory=±0.4 (40% tilt)
-- SOL: gamma=3.0, kappa=0.7, max_position=10.0, target_inventory=±4.0 (40% tilt)
+Preferred layout (2026-12-14): ``get_single_account_configs()`` — one net
+cross-margin subaccount (default ``e2_mm1``) quoting both ETH and SOL around
+``target_inventory = 0.0``. Resting bids and asks coexist at zero inventory
+backed by USDC IM, and opposing fills auto-net.
 
-Subaccount structure:
-- basket_a: ETH tilt long (+0.4), SOL tilt short (-4.0)
-- basket_b: ETH tilt short (-0.4), SOL tilt long (+4.0)
-
-Collateral sizing for the currently funded accounts:
-- The configured target is about $1350 gross per subaccount at current prices.
-- At 6x leverage, target initial margin is about $225.
-- The rebalancer keeps target margin at or below 83.3% of equity by default.
-- The max_position caps remain calibrated inventory bounds; the HB budget
-  checker and rebalancer margin guard prevent an underfunded account from
-  opening the full caps.
+Legacy layout (deprecated for neutral MM): ``get_basket_configs()`` — retained
+only for existing ``run_rebalancer_shadow.py`` references.
 """
 
 from mm_core.inventory import Caps
 from perp_bot.config import PerpPairConfig
 
 
+def get_single_account_configs(account_id: str = "e2_mm1") -> list[PerpPairConfig]:
+    """Return flat-target ETH/SOL configs on one net cross-margin subaccount."""
+    return [
+        PerpPairConfig(
+            coin="ETH",
+            exchange="hyperliquid",
+            account_id=account_id,
+            gamma=4.0,
+            kappa=0.5,
+            quote_size=0.015,
+            target_inventory=0.0,
+            leverage=6,
+            max_market_data_age_s=15.0,
+            caps=Caps(max_position=0.1, critical_position=0.15),
+        ),
+        PerpPairConfig(
+            coin="SOL",
+            exchange="hyperliquid",
+            account_id=account_id,
+            gamma=3.0,
+            kappa=0.7,
+            quote_size=0.3,
+            target_inventory=0.0,
+            leverage=6,
+            max_market_data_age_s=15.0,
+            caps=Caps(max_position=1.5, critical_position=3.0),
+        ),
+    ]
+
+
 def get_basket_configs() -> list[PerpPairConfig]:
-    """Return the four PerpPairConfig instances for the ETH/SOL basket."""
+    """DEPRECATED for neutral MM. Return the legacy four-instance tilted basket."""
     
     # ETH parameters (calibrated)
     eth_gamma = 4.0
