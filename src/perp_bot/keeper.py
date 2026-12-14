@@ -608,6 +608,7 @@ def build_intent(
                 ),
                 bid_size=bid_size,
                 ask_size=ask_size,
+                post_only_required=True,
             ),
             urgency=urgency,
         )
