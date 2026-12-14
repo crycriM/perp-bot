@@ -86,6 +86,7 @@ multiple keepers.
 | Run daily segments and offload completed data | [run_lighter_daily_capture.sh](scripts/run_lighter_daily_capture.sh) and [offload_lighter_captures.sh](scripts/offload_lighter_captures.sh) |
 | Validate discovery days and create missing profiles | [check_lighter_days.py](scripts/check_lighter_days.py) and [lighter_liquidity_profile.py](scripts/lighter_liquidity_profile.py) |
 | Score discovery liquidity, assign cohorts, and identify candidates | [score_lighter_markets.py](scripts/score_lighter_markets.py) |
+| Derive per-hour session shape and the active-hours window (tape or venue candles) | [lighter_session_profile.py](scripts/lighter_session_profile.py) |
 | Screen GLFT and fixed-spread candidates on a single capture, for Hyperliquid or Lighter | [calibrate_hl_lob.py](scripts/calibrate_hl_lob.py) |
 
 ```bash

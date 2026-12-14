@@ -341,3 +341,20 @@ def test_profile_paths_pools_segments_into_weekday_weekend_and_all(tmp_path):
     assert markets["all"]["14"]["book_h"] == pytest.approx(6 / 60)
     assert markets["all"]["14"]["days"] == 2
     assert markets["all"]["14"]["trades_usd_per_hour"] == pytest.approx(60_000.0)
+
+
+def test_archive_expansion_honours_explicit_dates(tmp_path):
+    for name in ("lighter_lob_20261120T000001", "lighter_lob_20261121T000001"):
+        segment = tmp_path / name
+        segment.mkdir()
+        (segment / "events.jsonl.gz").write_bytes(b"")
+        (segment / "DONE").touch()
+
+    paths = sp.expand_paths([tmp_path], dates=["2026-11-21"])
+
+    assert [path.name for path in paths] == ["lighter_lob_20261121T000001"]
+
+
+def test_missing_path_fails_with_a_clear_message(tmp_path):
+    with pytest.raises(ValueError, match="does not exist"):
+        sp.expand_paths([tmp_path / "nope"])

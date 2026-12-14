@@ -426,13 +426,24 @@ def resolve_market_ids(fetch: Callable[[str], Any] = _default_fetch) -> dict[str
 # --------------------------------------------------------------------------- #
 # path expansion
 # --------------------------------------------------------------------------- #
-def expand_paths(paths: Iterable[Path]) -> list[Path]:
-    """Expand archive directories to discovery-window segments; refuse the holdout."""
+def expand_paths(paths: Iterable[Path], dates: Iterable[str] | None = None) -> list[Path]:
+    """Expand archive directories to discovery-window segments; refuse the holdout.
+
+    ``dates`` restricts the expansion to those UTC days (the archive holds a
+    three-week discovery run and a full pass costs about 10 minutes per day).
+    """
+    wanted_days = set(dates) if dates else None
     segments: list[Path] = []
     for path in paths:
         if "lighter_lob_holdout" in str(path):
             raise ValueError(f"refusing to read the sealed holdout: {path}")
+        if not path.exists():
+            raise ValueError(f"path does not exist: {path}")
         if (path / "events.jsonl.gz").is_file() or (path / "events.jsonl").is_file():
+            match = SEGMENT.fullmatch(path.name)
+            day = "-".join(match.groups()) if match else None
+            if wanted_days and day not in wanted_days:
+                continue
             segments.append(path)
             continue
         for child in sorted(path.iterdir()):
@@ -441,6 +452,8 @@ def expand_paths(paths: Iterable[Path]) -> list[Path]:
                 continue
             day = "-".join(match.groups())
             if not FIRST_DAY <= day <= LAST_DAY:
+                continue
+            if wanted_days and day not in wanted_days:
                 continue
             if not (child / "DONE").exists():
                 continue
@@ -630,6 +643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bands", nargs="+", type=int, default=[10])
     parser.add_argument("--notionals", nargs="+", type=int, default=[5_000])
     parser.add_argument("--share", type=float, default=DEFAULT_SHARE)
+    parser.add_argument("--dates", nargs="+", default=None, help="restrict tape runs to these UTC days")
     parser.add_argument("--out", type=Path, default=None, help="write the JSON profile here")
     parser.add_argument("--candles", action="store_true", help="use venue hourly candles instead of tapes")
     parser.add_argument("--days", type=int, default=14, help="candle window in days")
@@ -652,7 +666,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.paths:
         parser.error("paths are required unless --candles is given")
-    segments = expand_paths(args.paths)
+    segments = expand_paths(args.paths, dates=args.dates)
     if not segments:
         print("no segments matched", file=sys.stderr)
         return 1
