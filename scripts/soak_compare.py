@@ -34,6 +34,8 @@ DEFAULT_BOOTSTRAP_SAMPLES = 2000
 # Keep book levels within this distance of mid (quotes sit 4-8 bps out; ETH depth-200 tapes hold ~0.3% each side).
 DEFAULT_BOOK_TRIM_BPS = 15.0
 MATCH_WINDOW_S = 2.0
+# A live session that starts later than this after midnight is replayed from its start, not from 00:00.
+LATE_START_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,7 @@ def load_and_sanitize_tape(
     files: Sequence[Path] | None = None,
     thin_tick_s: float | None = None,
     trim_bps: float | None = None,
+    start_ts: float | None = None,
 ) -> SanitizedTape:
     """Load capture tape (optionally filtered to one UTC day), drop own trades, subtract resting sizes.
 
@@ -275,6 +278,8 @@ def load_and_sanitize_tape(
     coin = coin.upper()
     tape_paths = list(files) if files is not None else _tape_files(tape_dir)
     day_bounds = _utc_day_bounds(utc_day) if utc_day is not None else None
+    if day_bounds is not None and start_ts is not None:
+        day_bounds = (max(day_bounds[0], start_ts), day_bounds[1])
 
     own_trade_ids = {
         str(f["trade_id"]) for f in fills if f.get("trade_id") is not None
@@ -458,9 +463,17 @@ def _run_harness_replay(
     bt.load_trades([Backtrade(t.ts, t.side, t.price, t.size) for t in replay_data.trades])
     t0, t1 = replay_data.books[0].ts, replay_data.books[-1].ts
     bt.load_funding([f for f in funding if t0 <= f["ts"] <= t1])
+    # ponytail: hooks the private decision logger to learn when the replay stopped quoting
+    stops: list[float] = []
+
+    def _catch_stop(record: Any) -> None:
+        if not stops and record.decision == "emergency_exit":
+            stops.append(record.ts)
+
+    bt._log_decision = _catch_stop
     asyncio.run(bt.run(duration_s=t1 - t0 + tick_s, tick_s=tick_s))
     maker_fills = [f for f in bt._pnl.fills if f.label == "maker"]
-    return bt.metrics(), maker_fills
+    return {**bt.metrics(), "first_emergency_ts": stops[0] if stops else None}, maker_fills
 
 
 def _resolve_30s_markout_bps(
@@ -735,6 +748,7 @@ def _matched_fill_count(
 
 def _format_markdown_report(report: dict[str, Any]) -> str:
     eq = report["equivalence"]
+    bq = report["both_quoting"]
     diag = report["diagnostics"]
     lines = [
         "# Lighter Soak Equivalence Report",
@@ -750,6 +764,18 @@ def _format_markdown_report(report: dict[str, Any]) -> str:
         f"- **Post-only rejects**: `{diag['post_only_rejects']}`",
         f"- **429 rate limits**: `{diag['rate_limit_429s']}`",
         f"- **Liquidation fill share**: `{diag['liquidation_fill_share']:.4f}`",
+        "",
+        "## Both sides quoting (supplementary, not a pass criterion)",
+        "",
+        f"- **Net edge diff (bps, 95% CI)**: `{bq['net_edge_diff_bps']['ci']}` ({bq['net_edge_diff_bps']['status']})",
+        f"- **30 s markout diff (bps, 95% CI)**: `{bq['markout_30s_diff_bps']['ci']}` ({bq['markout_30s_diff_bps']['status']})",
+        f"- **Pooled fill ratio (live/replay)**: `{bq['fill_ratio']['value']}` "
+        f"({bq['fill_ratio']['live_fills']}/{bq['fill_ratio']['replay_fills']})",
+        *[
+            f"- **{w['utc_day']}**: {datetime.fromtimestamp(w['start_ts'], tz=timezone.utc):%H:%M:%S} to "
+            f"{datetime.fromtimestamp(w['end_ts'], tz=timezone.utc):%H:%M:%S} UTC"
+            for w in bq["windows"]
+        ],
         "",
         "## Per UTC Hour",
         "",
@@ -775,6 +801,35 @@ def _load_funding_csv(path: Path | None) -> list[dict[str, float]]:
         return [{"ts": float(r["ts"]), "rate": float(r["rate"])} for r in csv.DictReader(fh)]
 
 
+def _live_stop_times(run_dir: Path, lifecycle: Sequence[dict[str, Any]]) -> dict[str, float]:
+    """First time per UTC day the live harness stopped quoting (planner exit or harness stop)."""
+    stops = [float(ev["ts_ms"]) / 1000.0 for ev in lifecycle if ev.get("event") == "stop"]
+    decisions = run_dir / "decisions.jsonl"
+    if decisions.is_file():
+        with decisions.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if '"emergency_exit"' in line:
+                    stops.append(float(json.loads(line)["ts_ms"]) / 1000.0)
+    first: dict[str, float] = {}
+    for ts in sorted(stops):
+        first.setdefault(_utc_day_str(ts), ts)
+    return first
+
+
+def _add_diffs(
+    live: dict[int, dict[str, Any]],
+    replay: dict[int, dict[str, Any]],
+    edge_diffs: list[float],
+    mo_diffs: list[float],
+) -> None:
+    for hr, lh in live.items():
+        rh = replay[hr]
+        if lh["fills"] > 0 or rh["fills"] > 0:
+            edge_diffs.append(lh["net_edge_bps"] - rh["net_edge_bps"])
+        if lh["markout_30s_bps"] is not None and rh["markout_30s_bps"] is not None:
+            mo_diffs.append(lh["markout_30s_bps"] - rh["markout_30s_bps"])
+
+
 def compare_soak(
     *,
     tape_dir: Path,
@@ -782,6 +837,7 @@ def compare_soak(
     out_dir: Path | None = None,
     funding_csv: Path | None = None,
     block_hours: int = DEFAULT_BOOTSTRAP_BLOCK_HOURS,
+    days: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     cfg_dict = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
     lifecycle = _read_jsonl(run_dir / "lifecycle.jsonl")
@@ -794,6 +850,27 @@ def compare_soak(
     day_files = discover_tape_days(tape_dir, coin)
     if not day_files:
         raise ValueError(f"no L2 books in tape {tape_dir} for {coin}")
+    if days:
+        missing = sorted(set(days) - set(day_files))
+        if missing:
+            raise ValueError(f"days not in tape {tape_dir}: {', '.join(missing)}")
+        day_files = {d: day_files[d] for d in sorted(set(days))}
+        lifecycle = [r for r in lifecycle if _utc_day_str(float(r["ts_ms"]) / 1000.0) in day_files]
+        raw_fills = [r for r in raw_fills if _utc_day_str(float(r["ts_ms"]) / 1000.0) in day_files]
+
+    # The harness labels its market exit "maker"; replay exits are excluded, so exclude it here too.
+    exit_ids = {str(ev.get("client_order_index")) for ev in lifecycle if ev.get("event") == "flatten_sent"}
+    raw_fills = [
+        {**f, "label": "taker"} if str(f.get("client_order_index")) in exit_ids else f
+        for f in raw_fills
+    ]
+    live_starts: dict[str, float] = {}
+    for ev in lifecycle:
+        if ev.get("event") == "account_seeded":
+            ts = float(ev["ts_ms"]) / 1000.0
+            day = _utc_day_str(ts)
+            live_starts[day] = min(ts, live_starts.get(day, ts))
+    live_stops = _live_stop_times(run_dir, lifecycle)
 
     funding = _load_funding_csv(funding_csv)
     venue = str(cfg_dict.get("exchange", "lighter"))
@@ -820,6 +897,11 @@ def compare_soak(
     hourly_rows: list[dict[str, Any]] = []
     edge_diffs: list[float] = []
     mo_diffs: list[float] = []
+    bq_edge_diffs: list[float] = []
+    bq_mo_diffs: list[float] = []
+    bq_windows: list[dict[str, Any]] = []
+    bq_live_fills = 0
+    bq_replay_fills = 0
     liquidation_trade_ids: set[Any] = set()
     removed_own_trades = 0
     adjusted_book_snapshots = 0
@@ -828,9 +910,13 @@ def compare_soak(
     matched_fills_total = 0
 
     for utc_day, files in day_files.items():
+        day_start, day_end = _utc_day_bounds(utc_day)
+        live_start = live_starts.get(utc_day)
+        late = live_start is not None and live_start - day_start > LATE_START_S
         sanitized = load_and_sanitize_tape(
             tape_dir, coin, fills=raw_fills, lifecycle=lifecycle, utc_day=utc_day, files=files,
             thin_tick_s=float(cfg_dict.get("tick_s", 0.25)), trim_bps=DEFAULT_BOOK_TRIM_BPS,
+            start_ts=live_start if late else None,
         )
         if not sanitized.replay.books:
             continue
@@ -838,7 +924,6 @@ def compare_soak(
         removed_own_trades += sanitized.removed_own_trades
         adjusted_book_snapshots += sanitized.adjusted_book_snapshots
 
-        day_start, day_end = _utc_day_bounds(utc_day)
         day_funding = [f for f in funding if day_start <= f["ts"] < day_end]
         day_metrics, replay_maker_fills = _run_harness_replay(
             sanitized.replay, cfg_dict, funding=day_funding,
@@ -858,12 +943,26 @@ def compare_soak(
 
         for hr in hours:
             lh = live_hourly[hr]
-            rh = replay_hourly[hr]
-            hourly_rows.append({"utc_hour": lh["utc_hour"], "live": lh, "replay": rh})
-            if lh["fills"] > 0 or rh["fills"] > 0:
-                edge_diffs.append(lh["net_edge_bps"] - rh["net_edge_bps"])
-            if lh["markout_30s_bps"] is not None and rh["markout_30s_bps"] is not None:
-                mo_diffs.append(lh["markout_30s_bps"] - rh["markout_30s_bps"])
+            hourly_rows.append({"utc_hour": lh["utc_hour"], "live": lh, "replay": replay_hourly[hr]})
+        _add_diffs(live_hourly, replay_hourly, edge_diffs, mo_diffs)
+
+        # Supplementary: only while both sides were still quoting.
+        books = sanitized.replay.books
+        ends = [books[-1].ts, live_stops.get(utc_day), day_metrics["first_emergency_ts"]]
+        end_ts = min(t for t in ends if t is not None)
+        bq_books = [b for b in books if b.ts < end_ts] if end_ts < books[-1].ts else list(books)
+        if bq_books:
+            bq_live = [f for f in day_live_fills if f.ts < end_ts]
+            bq_replay = [f for f in replay_maker_fills if f.ts < end_ts]
+            bq_hours = list(range(h_start, int(bq_books[-1].ts // 3600) + 1))
+            bq_series = [
+                _hourly_series(fills, bq_books, day_funding, venue=venue, coin=coin, hours=bq_hours)
+                for fills in (bq_live, bq_replay)
+            ]
+            _add_diffs(*bq_series, bq_edge_diffs, bq_mo_diffs)
+            bq_live_fills += len(bq_live)
+            bq_replay_fills += len(bq_replay)
+            bq_windows.append({"utc_day": utc_day, "start_ts": books[0].ts, "end_ts": end_ts})
 
         matched_fills_total += _matched_fill_count(
             day_live_fills, replay_maker_fills, price_tick=price_tick,
@@ -886,6 +985,14 @@ def compare_soak(
         replay_fills_total=total_replay_fills,
         block_len=block_hours,
     )
+    both_quoting = evaluate_equivalence(
+        hourly_net_edge_diffs=bq_edge_diffs,
+        hourly_markout_diffs=bq_mo_diffs,
+        live_fills_total=bq_live_fills,
+        replay_fills_total=bq_replay_fills,
+        block_len=block_hours,
+    )
+    both_quoting["windows"] = bq_windows
     diag = compute_lifecycle_diagnostics(
         lifecycle, raw_fills, liquidation_trade_ids=liquidation_trade_ids,
     )
@@ -901,6 +1008,7 @@ def compare_soak(
             "adjusted_book_snapshots": adjusted_book_snapshots,
         },
         "equivalence": eq,
+        "both_quoting": both_quoting,
         "diagnostics": diag,
         "days": day_summaries,
         "replay_metrics": day_summaries[-1]["replay_metrics"] if len(day_summaries) == 1 else None,
@@ -921,6 +1029,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--funding-csv", type=Path, default=None)
     parser.add_argument("--block-hours", type=int, default=DEFAULT_BOOTSTRAP_BLOCK_HOURS)
+    parser.add_argument("--day", action="append", dest="days", help="UTC day YYYY-MM-DD; repeatable (default: all)")
     args = parser.parse_args()
 
     report = compare_soak(
@@ -929,6 +1038,7 @@ def main() -> int:
         out_dir=args.out,
         funding_csv=args.funding_csv,
         block_hours=args.block_hours,
+        days=args.days,
     )
     print(json.dumps(report["equivalence"], indent=2))
     return 0 if report["equivalence"]["verdict"] == "pass" else 1
