@@ -431,3 +431,87 @@ def test_sanitize_tape_compacts_books_per_tick_and_before_trades_and_trims_far_l
     _write_gz_events(tmp_path / "tape2" / "events.jsonl.gz", events)
     thin2 = load_and_sanitize_tape(tmp_path / "tape2", "ETH", fills=[], lifecycle=[], thin_tick_s=0.25, trim_bps=15.0)
     assert [b.ts for b in thin2.replay.books] == [1.0, 1.15, 1.2, 1.4]
+
+
+_DAY0 = 1700006400  # 2023-11-15T00:00:00Z, start of the synthetic soak
+
+
+def _append_jsonl(path: Path, rows: list[dict]) -> None:
+    with path.open("a", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(r) + "\n" for r in rows)
+
+
+def test_days_filter_replays_only_selected_days_and_their_log_lines(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    with gzip.open(tape_dir / "events.jsonl.gz", "rt", encoding="utf-8") as fh:
+        day1 = [json.loads(line) for line in fh]
+    day2 = json.loads(json.dumps(day1))
+    for ev in day2:
+        rows = ev["data"] if ev["channel"] == "trades" else [ev["data"]]
+        for row in rows:
+            row["time"] += 86400_000
+            if "tid" in row:
+                row["tid"] += 100_000
+    _write_gz_events(tape_dir / "events.jsonl.gz", day1 + day2)
+    _append_jsonl(run_dir / "lifecycle.jsonl", [{"event": "rate_limit_429", "ts_ms": (_DAY0 + 90000) * 1000}])
+
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "out", days=["2023-11-15"])
+    assert [d["utc_day"] for d in report["days"]] == ["2023-11-15"]
+    assert report["diagnostics"]["rate_limit_429s"] == 0
+    with pytest.raises(ValueError, match="2023-11-20"):
+        compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "out2", days=["2023-11-20"])
+
+
+def test_live_exit_fill_is_excluded_from_maker_fills(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    base = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "a")
+    _append_jsonl(run_dir / "lifecycle.jsonl", [
+        {"event": "flatten_sent", "ts_ms": (_DAY0 + 5000) * 1000, "client_order_index": "777", "side": "sell"},
+    ])
+    _append_jsonl(run_dir / "fills.jsonl", [{
+        "ts_ms": (_DAY0 + 5000) * 1000, "trade_id": 1, "client_order_index": "777",
+        "side": "sell", "price": 2000.0, "size": 0.01, "fee": 0.0, "label": "maker",
+    }])
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "b")
+    assert report["equivalence"]["fill_ratio"]["live_fills"] == base["equivalence"]["fill_ratio"]["live_fills"]
+
+
+def test_late_live_start_starts_the_replay_there(tmp_path, monkeypatch):
+    import soak_compare
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    _append_jsonl(run_dir / "lifecycle.jsonl", [{"event": "account_seeded", "ts_ms": (_DAY0 + 7200) * 1000}])
+    starts = []
+    orig = soak_compare._run_harness_replay
+
+    def _spy(replay_data, cfg, funding=()):
+        starts.append(replay_data.books[0].ts)
+        return orig(replay_data, cfg, funding=funding)
+
+    monkeypatch.setattr(soak_compare, "_run_harness_replay", _spy)
+    soak_compare.compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "out")
+    assert starts == [_DAY0 + 7200]
+
+
+def test_both_quoting_figure_stops_at_the_earlier_stop_and_leaves_official_unchanged(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    base = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "a")
+    stop = _DAY0 + 4 * 3600
+    _write_jsonl(run_dir / "decisions.jsonl", [
+        {"ts_ms": _DAY0 * 1000, "decision": "quote"},
+        {"ts_ms": stop * 1000, "decision": "emergency_exit"},
+    ])
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "b")
+
+    assert report["equivalence"] == base["equivalence"]
+    bq = report["both_quoting"]
+    assert bq["windows"] == [{"utc_day": "2023-11-15", "start_ts": _DAY0, "end_ts": stop}]
+    assert 0 < bq["fill_ratio"]["replay_fills"] < base["equivalence"]["fill_ratio"]["replay_fills"]
+    assert bq["fill_ratio"]["live_fills"] == bq["fill_ratio"]["replay_fills"]
+    assert "Both sides quoting" in (tmp_path / "b" / "report.md").read_text()
