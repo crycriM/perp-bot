@@ -310,3 +310,34 @@ def test_markdown_report_names_markets_and_active_window():
     assert "CRCL" in report
     assert "13:00-16:00" in report
     assert "0.20" in report or "0.2" in report
+
+
+def test_profile_paths_pools_segments_into_weekday_weekend_and_all(tmp_path):
+    friday = tmp_path / "lighter_lob_20261120T000001"
+    friday.mkdir()
+    _write(
+        friday / "events.jsonl",
+        [
+            _book("CRCL", _ts(2026, 11, 20, 14, 0)),
+            _book("CRCL", _ts(2026, 11, 20, 14, 2)),
+            _book("CRCL", _ts(2026, 11, 20, 14, 4)),
+        ],
+    )
+    saturday = tmp_path / "lighter_lob_20261121T000001"
+    saturday.mkdir()
+    _write(
+        saturday / "events.jsonl",
+        [
+            _book("CRCL", _ts(2026, 11, 21, 14, 0)),
+            _book("CRCL", _ts(2026, 11, 21, 14, 2)),
+            _trade("CRCL", _ts(2026, 11, 21, 14, 1), 6_000.0, 1),
+        ],
+    )
+
+    markets = sp.profile_paths([friday, saturday], **_KNOBS)["markets"]["CRCL"]
+
+    assert markets["weekday"]["14"]["book_h"] == pytest.approx(4 / 60)
+    assert markets["weekend"]["14"]["book_h"] == pytest.approx(2 / 60)
+    assert markets["all"]["14"]["book_h"] == pytest.approx(6 / 60)
+    assert markets["all"]["14"]["days"] == 2
+    assert markets["all"]["14"]["trades_usd_per_hour"] == pytest.approx(60_000.0)

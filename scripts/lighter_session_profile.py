@@ -476,8 +476,8 @@ def profile_paths(
         )
         for coin, labels in one["markets"].items():
             for label, hours in labels.items():
-                if label == "all":
-                    continue
+                # "all" is pooled per segment (exact within it) and then re-weighted
+                # across segments, never rebuilt from the weekday/weekend rows.
                 for hour, row in hours.items():
                     combined[coin][label][int(hour)].append(row)
     markets: dict[str, Any] = {}
@@ -497,34 +497,58 @@ def profile_paths(
 
 
 def _rescale(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Merge per-segment summaries of one hour: totals summed, medians re-weighted by book time."""
-    first = rows[0]
+    """Merge per-segment summaries of one hour.
+
+    Totals are summed. Medians are book-time-weighted means of the per-segment
+    medians, which is an approximation of the pooled median (the exact pooled
+    median would need the raw samples); it is the same treatment the daily
+    scorer uses for multi-segment days, and it never re-reads the tape.
+    """
     total_h = sum(row.get("book_h") or 0.0 for row in rows)
     total_usd = sum(row.get("trades_usd") or 0.0 for row in rows)
+    total_samples = sum(row.get("samples") or 0 for row in rows)
     return {
         "book_h": total_h,
         "days": sum(row.get("days") or 0 for row in rows),
-        "samples": sum(row.get("samples") or 0 for row in rows),
+        "samples": total_samples,
         "spread_bps_p50": _weighted(rows, "spread_bps_p50", total_h),
         "spread_bps_p95": _weighted(rows, "spread_bps_p95", total_h),
-        "depth_usd_p50": first.get("depth_usd_p50", {}),
-        "band_covered_frac": first.get("band_covered_frac", {}),
-        "size_spread_bps_p50": first.get("size_spread_bps_p50", {}),
-        "size_fillable_frac": first.get("size_fillable_frac", {}),
+        "depth_usd_p50": _nested_weighted(rows, "depth_usd_p50", total_h),
+        "band_covered_frac": _nested_weighted(rows, "band_covered_frac", total_h),
+        "size_spread_bps_p50": _nested_weighted(rows, "size_spread_bps_p50", total_h),
+        "size_fillable_frac": _nested_weighted(rows, "size_fillable_frac", total_samples),
         "trades": sum(row.get("trades") or 0 for row in rows),
         "trades_usd": total_usd,
         "trades_usd_per_hour": total_usd / total_h if total_h > 0 else None,
-        "minutes_with_trades_frac": first.get("minutes_with_trades_frac"),
+        "minutes_with_trades_frac": _weighted(rows, "minutes_with_trades_frac", total_h),
     }
 
 
-def _weighted(rows: list[dict[str, Any]], key: str, total_h: float) -> float | None:
+def _weighted(rows: list[dict[str, Any]], key: str, total_weight: float) -> float | None:
     pairs = [(row[key], row.get("book_h") or 0.0) for row in rows if row.get(key) is not None]
     if not pairs:
         return None
-    if total_h <= 0:
+    if total_weight <= 0:
         return statistics.mean(value for value, _ in pairs)
-    return sum(value * weight for value, weight in pairs) / total_h
+    return sum(value * weight for value, weight in pairs) / total_weight
+
+
+def _nested_weighted(rows: list[dict[str, Any]], key: str, total_weight: float) -> dict[str, float]:
+    subkeys = sorted({sub for row in rows for sub in (row.get(key) or {})})
+    out: dict[str, float] = {}
+    for sub in subkeys:
+        pairs = [
+            (row[key][sub], row.get("book_h") or 0.0)
+            for row in rows
+            if isinstance(row.get(key), dict) and row[key].get(sub) is not None
+        ]
+        if not pairs:
+            continue
+        if total_weight > 0:
+            out[sub] = sum(value * w for value, w in pairs) / total_weight
+        else:
+            out[sub] = statistics.mean(value for value, _ in pairs)
+    return out
 
 
 # --------------------------------------------------------------------------- #
