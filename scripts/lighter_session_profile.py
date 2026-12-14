@@ -265,18 +265,20 @@ def session_profile(
         "bands_bps": list(bands_bps),
         "notionals": list(notionals),
         "markets": profile,
-        "active_hours": _attach_hours(profile),
+        "active_hours": _attach_hours(profile, notionals),
     }
 
 
-def _attach_hours(profile: Mapping[str, Any]) -> dict[str, Any]:
+def _attach_hours(profile: Mapping[str, Any], notionals: Sequence[int]) -> dict[str, Any]:
     """Derive the active-hours window per market from the merged 24 h profile."""
+    size_key = str(notionals[0]) if notionals else None
     out = {}
     for coin, rows in profile.items():
         all_rows = rows.get("all", {})
         flow = {int(hour): row.get("trades_usd_per_hour") for hour, row in all_rows.items()}
         spread = {
-            int(hour): (row.get("size_spread_bps_p50") or {}).get("5000") for hour, row in all_rows.items()
+            int(hour): (row.get("size_spread_bps_p50") or {}).get(size_key)
+            for hour, row in all_rows.items()
         }
         weekday_rows = rows.get("weekday", {})
         weekday_flow = {int(hour): row.get("trades_usd_per_hour") for hour, row in weekday_rows.items()}
