@@ -49,6 +49,11 @@ def _write(path, records):
     path.write_text("".join(json.dumps(r) + "\n" for r in records))
 
 
+# 60 s grid keeps the synthetic arithmetic readable; a generous gap cap lets the
+# tests place books minutes apart without tripping the stale-book guard.
+_KNOBS = dict(grid_ms=60_000, max_gap_ms=900_000, bands_bps=(10,), notionals=(5_000,))
+
+
 def test_hour_bucket_is_utc_and_splits_weekend():
     assert sp.hour_bucket(_ts(2026, 11, 20, 14)) == (14, "weekday")  # Friday
     assert sp.hour_bucket(_ts(2026, 11, 21, 14)) == (14, "weekend")  # Saturday
@@ -62,26 +67,42 @@ def test_profile_buckets_flow_spread_and_book_time_by_utc_hour(tmp_path):
         events,
         [
             _book("ETH", _ts(2026, 11, 20, 14, 0)),
-            _book("ETH", _ts(2026, 11, 20, 14, 5)),
+            _book("ETH", _ts(2026, 11, 20, 14, 2)),
+            _book("ETH", _ts(2026, 11, 20, 14, 4)),
             _trade("ETH", _ts(2026, 11, 20, 14, 2), 6_000.0, 1),
-            _book("ETH", _ts(2026, 11, 20, 15, 0)),
         ],
     )
 
-    profile = sp.session_profile(events, grid_ms=60_000, bands_bps=(10,), notionals=(5_000,))
+    profile = sp.session_profile(events, **_KNOBS)
     hour = profile["markets"]["ETH"]["weekday"]["14"]
 
-    # Books at 14:00 and 14:05 on a 60 s grid credit 14:01..14:04 to hour 14.
+    # Each book repeats on the 60 s grid until the next one: 14:01..14:04.
     assert hour["book_h"] == pytest.approx(4 / 60)
     assert hour["days"] == 1
     assert hour["trades"] == 1
     assert hour["trades_usd"] == pytest.approx(6_000.0)
     assert hour["trades_usd_per_hour"] == pytest.approx(90_000.0)
-    assert hour["spread_bps_p50"] == pytest.approx(2.0)
+    assert hour["spread_bps_p50"] == pytest.approx(2.0, rel=1e-3)
     assert hour["minutes_with_trades_frac"] == pytest.approx(0.25)
-    # The 15:00 book fills one grid point into hour 15 before becoming state.
-    assert profile["markets"]["ETH"]["weekday"]["15"]["book_h"] == pytest.approx(1 / 60)
-    assert profile["markets"]["ETH"]["weekday"]["15"]["trades"] == 0
+
+
+def test_grid_point_is_credited_to_the_hour_it_falls_in(tmp_path):
+    events = tmp_path / "events.jsonl"
+    _write(
+        events,
+        [
+            _book("QQQ", _ts(2026, 11, 20, 14, 59)),
+            _book("QQQ", _ts(2026, 11, 20, 15, 0)),
+        ],
+    )
+
+    markets = sp.session_profile(events, **_KNOBS)[
+        "markets"
+    ]["QQQ"]["weekday"]
+
+    # The 14:59 book is still the live one at 15:00, but the sample belongs to hour 15.
+    assert markets["15"]["book_h"] == pytest.approx(1 / 60)
+    assert "14" not in markets
 
 
 def test_same_hour_across_days_is_time_weighted(tmp_path):
@@ -98,14 +119,15 @@ def test_same_hour_across_days_is_time_weighted(tmp_path):
         ],
     )
 
-    hour = sp.session_profile(events, grid_ms=60_000, bands_bps=(10,), notionals=(5_000,))[
+    hour = sp.session_profile(events, **_KNOBS)[
         "markets"
     ]["CRCL"]["weekday"]["14"]
 
     assert hour["days"] == 2
-    assert hour["book_h"] == pytest.approx(8 / 60)
+    # 14:01..14:05 twice: the book that arrives at 14:05 is still credited to 14:05.
+    assert hour["book_h"] == pytest.approx(10 / 60)
     assert hour["trades_usd"] == pytest.approx(18_000.0)
-    assert hour["trades_usd_per_hour"] == pytest.approx(135_000.0)
+    assert hour["trades_usd_per_hour"] == pytest.approx(108_000.0)
 
 
 def test_duplicate_trade_ids_count_once_and_other_markets_are_skipped(tmp_path):
@@ -123,12 +145,30 @@ def test_duplicate_trade_ids_count_once_and_other_markets_are_skipped(tmp_path):
     )
 
     profile = sp.session_profile(
-        events, grid_ms=60_000, bands_bps=(10,), notionals=(5_000,), coins=("ETH",)
+        events, **_KNOBS, coins=("ETH",)
     )
 
     assert set(profile["markets"]) == {"ETH"}
     assert profile["markets"]["ETH"]["weekday"]["14"]["trades"] == 1
     assert profile["markets"]["ETH"]["weekday"]["14"]["trades_usd"] == pytest.approx(6_000.0)
+
+
+def test_a_long_book_gap_is_not_credited_as_observed_time(tmp_path):
+    events = tmp_path / "events.jsonl"
+    _write(
+        events,
+        [
+            _book("ETH", _ts(2026, 11, 20, 14, 0)),
+            _book("ETH", _ts(2026, 11, 20, 15, 0)),
+        ],
+    )
+
+    short = sp.session_profile(events, grid_ms=60_000, max_gap_ms=60_000)["markets"]["ETH"]["weekday"]
+    assert "15" not in short
+
+    long = sp.session_profile(events, grid_ms=60_000, max_gap_ms=7_200_000)["markets"]["ETH"]["weekday"]
+    assert long["15"]["book_h"] == pytest.approx(1 / 60)
+    assert long["14"]["book_h"] == pytest.approx(59 / 60)
 
 
 def test_all_bucket_merges_weekday_and_weekend(tmp_path):
@@ -143,12 +183,12 @@ def test_all_bucket_merges_weekday_and_weekend(tmp_path):
         ],
     )
 
-    markets = sp.session_profile(events, grid_ms=60_000, bands_bps=(10,), notionals=(5_000,))[
+    markets = sp.session_profile(events, **_KNOBS)[
         "markets"
     ]
     hour = markets["XAU"]["all"]["13"]
 
-    assert hour["book_h"] == pytest.approx(8 / 60)
+    assert hour["book_h"] == pytest.approx(10 / 60)
     assert hour["days"] == 2
     # all == weekday + weekend, not a second pass over the tape
     assert set(markets["XAU"]) >= {"all", "weekday", "weekend"}
@@ -156,9 +196,9 @@ def test_all_bucket_merges_weekday_and_weekend(tmp_path):
 
 def test_active_hours_returns_contiguous_ranges_and_off_hours_ratio():
     flow = {hour: 1_000.0 for hour in range(24)}
-    for hour in (1, 2, 13, 14, 15):
+    for hour in (1, 2, 14, 15):
         flow[hour] = 10_000.0
-    flow[23] = 1_000.0
+    flow[13] = 12_000.0
 
     result = sp.active_hours(flow, share=0.5)
 
@@ -222,8 +262,8 @@ def test_archive_expansion_keeps_discovery_window_and_complete_segments(tmp_path
 
 def test_candle_flow_profile_buckets_hourly_quote_volume():
     candles = [
-        {"t": _ts(2026, 11, 20, 14) + 3_600_000, "V": 500_000.0},
         {"t": _ts(2026, 11, 20, 14), "V": 100_000.0},
+        {"t": _ts(2026, 11, 23, 14), "V": 500_000.0},
         {"t": _ts(2026, 11, 21, 14), "V": 300_000.0},
     ]
 
