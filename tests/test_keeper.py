@@ -1,15 +1,18 @@
 import json
 import time
+from unittest.mock import MagicMock
 
 import pytest
 
-from mm_core.contracts import ExecIntent
+from mm_core.contracts import ExecIntent, QuoteSpec
 from mm_core.inventory import Caps
 from mm_core.risk_policy import Decision
 
 from perp_bot.config import PerpPairConfig
 from perp_bot.keeper import Keeper, build_intent
-from perp_bot.opms_client import Position
+from perp_bot.opms_client import OpmsClient, Position
+
+from .test_opms_client import json_response
 
 
 _MARGIN_NOT_SET = object()
@@ -628,3 +631,39 @@ async def test_keeper_pulls_quotes_after_repeated_tick_errors():
     for _ in range(MAX_TICK_ERRORS):
         await keeper._tick()
     assert len(client.sends) == 1 and client.sends[0].quote is None
+
+
+@pytest.mark.parametrize("decision", [Decision.QUOTE, Decision.WIDEN])
+def test_build_intent_passes_post_only_required_explicitly(decision, monkeypatch):
+    """QuoteSpec already defaults to True, so only the constructor call shows
+    that the keeper itself states the requirement."""
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        return QuoteSpec(*args, **kwargs)
+
+    monkeypatch.setattr("perp_bot.keeper.QuoteSpec", capture)
+    config = PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5)
+
+    build_intent(config, decision, "passive", 100.0, 0.0, [], config.caps.max_position)
+
+    assert len(calls) == 1
+    assert calls[0].get("post_only_required") is True, "keeper relies on the QuoteSpec default"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [Decision.QUOTE, Decision.WIDEN])
+async def test_keeper_quote_payload_carries_post_only_required(decision):
+    config = PerpPairConfig(coin="BTC", gamma=1.0, kappa=0.5)
+    intent = build_intent(config, decision, "passive", 100.0, 0.0, [], config.caps.max_position)
+    assert intent.quote.post_only_required is True
+
+    session = MagicMock(closed=False)
+    session.post.return_value = json_response({"status": "accepted"})
+    client = OpmsClient("http://opms.invalid", "ws://opms.invalid", "hyperliquid", "BTC", config)
+    client._session = session
+
+    await client.send_intent(intent)
+
+    assert session.post.call_args.kwargs["json"]["quote"]["post_only_required"] is True
