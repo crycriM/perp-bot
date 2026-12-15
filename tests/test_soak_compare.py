@@ -527,3 +527,15 @@ def test_duplicate_trade_ids_in_fills_log_count_once(tmp_path):
     _append_jsonl(run_dir / "fills.jsonl", rows)
     report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "b")
     assert report["equivalence"]["fill_ratio"]["live_fills"] == base["equivalence"]["fill_ratio"]["live_fills"]
+
+
+def test_resent_fill_records_are_counted_once(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    base = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "a")
+    first = json.loads((run_dir / "fills.jsonl").read_text().splitlines()[0])
+    # An account feed resend re-logs an old trade with a later receive time
+    _append_jsonl(run_dir / "fills.jsonl", [{**first, "ts_ms": first["ts_ms"] + 3_600_000}])
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "b")
+    assert report["equivalence"]["fill_ratio"]["live_fills"] == base["equivalence"]["fill_ratio"]["live_fills"]
