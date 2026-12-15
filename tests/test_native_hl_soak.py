@@ -313,7 +313,21 @@ async def test_keeper_409_unreconciled_halts_immediately_and_triggers_teardown(t
     def on_intent(srv: MockOpmsServer, payload: dict):
         return 409, {"detail": "stop_unconfirmed"}
 
-    server = MockOpmsServer(equity=350.0, positions={"ETH": 0.0, "SOL": 0.0}, on_intent=on_intent)
+    server = MockOpmsServer(
+        equity=350.0,
+        positions={"ETH": 0.0, "SOL": 0.0},
+        strategies=[{"strategy_id": "strat-409-1", "account_id": "e2_mm1", "status": "running"}],
+        on_intent=on_intent,
+    )
+    # Wait: preflight requires 0 running strategies; simulate strategy appearing when intent is sent
+    server.strategies.clear()
+
+    def on_intent_with_strategy(srv: MockOpmsServer, payload: dict):
+        if not srv.strategies:
+            srv.strategies.append({"strategy_id": "strat-409-1", "account_id": srv.account_id, "status": "running"})
+        return 409, {"detail": "stop_unconfirmed"}
+
+    server.on_intent = on_intent_with_strategy
     await server.start()
     artifact_dir = tmp_path / "halt_409"
     try:
@@ -326,21 +340,100 @@ async def test_keeper_409_unreconciled_halts_immediately_and_triggers_teardown(t
                 "--ws-base-url", server.ws_base_url,
                 "--artifact-dir", str(artifact_dir),
                 "--duration-s", "10.0",
-                "--tick-s", "2.0",
+                "--tick-s", "0.5",
                 "--monitor-s", "1.0",
             ])),
             timeout=3.0,
         )
         elapsed = time.monotonic() - t0
-        assert elapsed < 2.0  # halted immediately without waiting for tick_s or duration_s
+        assert elapsed < 1.5  # halted on first 409 without burning 5 * tick_s (2.5s) or duration_s
 
         # No retries (5 ticks) and no extra quote-pull intent on 409
         assert len(server.intents) <= 2  # at most 1 per coin (ETH, SOL)
         assert all(i.get("quote") is not None for i in server.intents)
+        assert "strat-409-1" in server.stopped_strategy_ids
 
         postflight = json.loads((artifact_dir / "postflight.json").read_text(encoding="utf-8"))
         assert postflight["passed"] is True
         assert postflight["halt_reasons"]
         assert any("stop_unconfirmed" in reason for reason in postflight["halt_reasons"].values())
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_shadow_mode_writes_decision_logs_and_sends_zero_intents(tmp_path):
+    import run_native_hl_soak as soak
+
+    server = MockOpmsServer(equity=350.0, positions={"ETH": 0.0, "SOL": 0.0})
+    await server.start()
+    artifact_dir = tmp_path / "shadow"
+    try:
+        rc = await asyncio.wait_for(
+            soak.run_soak(soak.parse_args([
+                "--shadow",
+                "--no-spawn",
+                "--base-url", server.base_url,
+                "--ws-base-url", server.ws_base_url,
+                "--artifact-dir", str(artifact_dir),
+                "--duration-s", "0.25",
+                "--tick-s", "0.05",
+                "--monitor-s", "0.1",
+            ])),
+            timeout=3.0,
+        )
+        assert rc == 0
+        assert server.intents == []
+        assert (artifact_dir / "eth.decisions.jsonl").exists()
+        assert (artifact_dir / "sol.decisions.jsonl").exists()
+        assert (artifact_dir / "monitor.jsonl").exists()
+        postflight = json.loads((artifact_dir / "postflight.json").read_text(encoding="utf-8"))
+        assert postflight["passed"] is True
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_non_flat_postflight_exits_nonzero(tmp_path, monkeypatch):
+    import run_native_hl_soak as soak
+
+    monkeypatch.setenv("OPMS_NATIVE_MAINNET", "confirm")
+    monkeypatch.setenv("OPMS_NATIVE_PLACE_ORDERS", "confirm")
+
+    def on_intent(srv: MockOpmsServer, payload: dict):
+        if payload.get("urgency") == "emergency":
+            # Emergency flatten fails to flatten residual ETH
+            return 200, {"status": "failed"}
+        srv.positions["ETH"] = 0.015
+        srv.equity = 340.0
+        return 200, {"status": "accepted", "strategy_id": "strat-stuck"}
+
+    server = MockOpmsServer(equity=350.0, positions={"ETH": 0.0, "SOL": 0.0}, on_intent=on_intent)
+    await server.start()
+    artifact_dir = tmp_path / "non_flat"
+    try:
+        rc = await asyncio.wait_for(
+            soak.run_soak(soak.parse_args([
+                "--live",
+                "--no-spawn",
+                "--base-url", server.base_url,
+                "--ws-base-url", server.ws_base_url,
+                "--artifact-dir", str(artifact_dir),
+                "--duration-s", "5.0",
+                "--tick-s", "0.05",
+                "--monitor-s", "0.05",
+                "--flatten-wait-s", "0.01",
+            ])),
+            timeout=3.0,
+        )
+        assert rc != 0
+        # 1 initial emergency flatten + 1 bounded retry = 2 emergency intents for ETH
+        eth_emergencies = [
+            i for i in server.intents
+            if i.get("urgency") == "emergency" and i.get("coin") == "ETH"
+        ]
+        assert len(eth_emergencies) == 2
+        postflight = json.loads((artifact_dir / "postflight.json").read_text(encoding="utf-8"))
+        assert postflight["passed"] is False
     finally:
         await server.stop()
