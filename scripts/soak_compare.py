@@ -844,7 +844,10 @@ def compare_soak(
     fills_path = run_dir / "fills.jsonl"
     if not fills_path.is_file() and (run_dir / "fills").is_file():
         fills_path = run_dir / "fills"
-    raw_fills = _read_jsonl(fills_path)
+    # A restart can log the same trade twice; count each trade_id once.
+    raw_fills = list({
+        (f["trade_id"] if f.get("trade_id") is not None else id(f)): f for f in _read_jsonl(fills_path)
+    }.values())
 
     coin = str(cfg_dict["coin"]).upper()
     day_files = discover_tape_days(tape_dir, coin)

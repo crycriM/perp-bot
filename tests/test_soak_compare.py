@@ -515,3 +515,15 @@ def test_both_quoting_figure_stops_at_the_earlier_stop_and_leaves_official_uncha
     assert 0 < bq["fill_ratio"]["replay_fills"] < base["equivalence"]["fill_ratio"]["replay_fills"]
     assert bq["fill_ratio"]["live_fills"] == bq["fill_ratio"]["replay_fills"]
     assert "Both sides quoting" in (tmp_path / "b" / "report.md").read_text()
+
+
+def test_duplicate_trade_ids_in_fills_log_count_once(tmp_path):
+    from soak_compare import compare_soak
+
+    tape_dir, run_dir = _build_synthetic_soak(tmp_path)
+    base = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "a")
+    rows = [json.loads(x) for x in (run_dir / "fills.jsonl").read_text().splitlines() if x.strip()]
+    assert rows and all("trade_id" in r for r in rows)
+    _append_jsonl(run_dir / "fills.jsonl", rows)
+    report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "b")
+    assert report["equivalence"]["fill_ratio"]["live_fills"] == base["equivalence"]["fill_ratio"]["live_fills"]
