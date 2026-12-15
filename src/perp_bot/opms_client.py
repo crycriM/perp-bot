@@ -11,6 +11,14 @@ from perp_bot.margin_health import fail_closed_margin_available
 
 logger = logging.getLogger(__name__)
 
+
+class OpmsUnreconciledError(RuntimeError):
+    """OPMS returned HTTP 409 because a market/account is latched unreconciled."""
+
+
+class OpmsIntentRejectedError(RuntimeError):
+    """OPMS returned HTTP 422 rejecting an intent (e.g. post_only_unsupported)."""
+
 @dataclass
 class Position:
     coin: str
@@ -76,6 +84,10 @@ class OpmsClient:
             payload["client_id"] = f"{intent.venue}:{intent.coin}:{uuid.uuid4().hex[:12]}"
         async with session.post(f"{self.base_url}/api/v1/intents", json=payload) as resp:
             body = await resp.json()
+            if resp.status == 409:
+                raise OpmsUnreconciledError(f"OPMS rejected intent (409): {body}")
+            if resp.status == 422:
+                raise OpmsIntentRejectedError(f"OPMS rejected intent (422): {body}")
             if resp.status >= 400:
                 raise RuntimeError(f"OPMS rejected intent ({resp.status}): {body}")
             return body

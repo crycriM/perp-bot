@@ -20,7 +20,7 @@ from mm_core.vol import VOLATILITY_MODELS
 
 from perp_bot.config import PerpPairConfig
 from perp_bot.margin_health import fail_closed_margin_available
-from perp_bot.opms_client import OpmsClient
+from perp_bot.opms_client import OpmsClient, OpmsIntentRejectedError, OpmsUnreconciledError
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +117,8 @@ class Keeper:
         self._margin_available: float | None = None
         self._mid_history: deque = deque(maxlen=MID_HISTORY_LEN)
         self._running = False
+        self.halted: bool = False
+        self.halt_reason: str | None = None
         self._last_funding_ts: float | None = None
         self._last_md_rx = time.monotonic()  # local receipt time of the last usable snapshot
         self._tick_errors = 0
@@ -321,10 +323,14 @@ class Keeper:
         self._running = True
         while self._running:
             await self._tick()
+            if not self._running:
+                break
             await asyncio.sleep(self.tick_s)
 
     async def stop(self):
         self._running = False
+        self.halted: bool = False
+        self.halt_reason: str | None = None
         await self.client.stop()
         if self._decision_log is not None:
             self._decision_log.close()
@@ -509,6 +515,13 @@ class Keeper:
                 f"{' (changed)' if changed else ''}"
             )
             self._tick_errors = 0
+        except (OpmsUnreconciledError, OpmsIntentRejectedError) as exc:
+            logger.critical(f"OPMS fatal intent error — halting keeper: {exc}")
+            self.halted = True
+            self.halt_reason = str(exc)
+            self._running = False
+            if not isinstance(exc, OpmsUnreconciledError):
+                await self._pull_quotes()
         except Exception:
             self._tick_errors += 1
             logger.exception(f"Tick error ({self._tick_errors} consecutive)")
