@@ -538,4 +538,6 @@ def test_resent_fill_records_are_counted_once(tmp_path):
     # An account feed resend re-logs an old trade with a later receive time
     _append_jsonl(run_dir / "fills.jsonl", [{**first, "ts_ms": first["ts_ms"] + 3_600_000}])
     report = compare_soak(tape_dir=tape_dir, run_dir=run_dir, out_dir=tmp_path / "b")
+    live_by_hour = lambda r: [h["live"]["fills"] for h in r["hourly"]]
     assert report["equivalence"]["fill_ratio"]["live_fills"] == base["equivalence"]["fill_ratio"]["live_fills"]
+    assert live_by_hour(report) == live_by_hour(base)  # the first record's time is the real one
