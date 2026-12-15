@@ -244,6 +244,46 @@ async def _fetch_position(
     return signed, margin_avail
 
 
+async def _fetch_open_orders(
+    http: aiohttp.ClientSession,
+    base_url: str,
+    coin: str,
+    account_id: str,
+) -> list[Any]:
+    """Fetch resting order IDs for a scoped coin and account from OPMS."""
+    url = f"{base_url}/api/v1/orders/{EXCHANGE}/{coin}-USD?account_id={account_id}"
+    async with http.get(url) as resp:
+        data = await resp.json()
+        if resp.status >= 400:
+            raise RuntimeError(f"open orders check failed ({resp.status}): {data}")
+    if not isinstance(data, dict) or not isinstance(data.get("orders"), list):
+        raise ValueError(f"malformed OPMS open orders: {data}")
+    order_ids: list[Any] = []
+    for item in data["orders"]:
+        if isinstance(item, dict) and "order_id" in item:
+            order_ids.append(item["order_id"])
+        else:
+            raise ValueError(f"malformed OPMS order entry: {item}")
+    return order_ids
+
+
+async def _cancel_all_orders(
+    http: aiohttp.ClientSession,
+    base_url: str,
+    coin: str,
+    account_id: str,
+) -> dict[str, Any]:
+    """Cancel all resting orders for a scoped coin and account via OPMS."""
+    url = f"{base_url}/api/v1/orders/{EXCHANGE}/{coin}-USD/cancel-all?account_id={account_id}"
+    async with http.post(url) as resp:
+        data = await resp.json()
+        if resp.status >= 400:
+            raise RuntimeError(f"cancel-all failed ({resp.status}): {data}")
+    if not isinstance(data, dict):
+        raise ValueError(f"malformed OPMS cancel-all response: {data}")
+    return data
+
+
 async def _fetch_running_strategies(
     http: aiohttp.ClientSession,
     base_url: str,
@@ -294,6 +334,7 @@ async def _run_preflight(
     equity: float | None = None
     running_ids: list[str] = []
     positions: dict[str, float] = {}
+    open_orders: dict[str, list[Any]] = {}
 
     try:
         async with http.get(f"{base_url}/api/v1/accounts/{EXCHANGE}/{args.account_id}") as resp:
@@ -332,6 +373,14 @@ async def _run_preflight(
         except Exception as exc:
             errors.append(f"position check error for {coin}: {exc}")
 
+        try:
+            order_ids = await _fetch_open_orders(http, base_url, coin, args.account_id)
+            open_orders[coin] = order_ids
+            if order_ids:
+                errors.append(f"open orders present for {coin}: {order_ids}")
+        except Exception as exc:
+            errors.append(f"open orders check error for {coin}: {exc}")
+
     report = {
         "ts": time.time(),
         "mode": args.mode,
@@ -342,6 +391,7 @@ async def _run_preflight(
         "min_collateral": args.min_collateral,
         "running_strategies": running_ids,
         "positions": positions,
+        "open_orders": open_orders,
         "errors": errors,
         "passed": len(errors) == 0,
     }
@@ -371,6 +421,63 @@ async def _submit_emergency_flatten(
         body = await resp.json()
         if resp.status >= 400:
             raise RuntimeError(f"emergency flatten rejected ({resp.status}): {body}")
+
+
+def _cancel_retry_wait_s(flatten_wait_s: float) -> float:
+    """Use >= 1.0s cooldown in production while honoring sub-0.5s test overrides."""
+    if flatten_wait_s < 0.5:
+        return max(0.0, flatten_wait_s)
+    return max(flatten_wait_s, 1.0)
+
+
+async def _cancel_all_open_orders(
+    http: aiohttp.ClientSession,
+    base_url: str,
+    account_id: str,
+    coins: list[str],
+    flatten_wait_s: float,
+) -> tuple[dict[str, list[Any]], list[str]]:
+    """Cancel all resting orders per coin with one bounded retry and verify empty."""
+    errors: list[str] = []
+    open_orders: dict[str, list[Any]] = {}
+    retry_wait_s = _cancel_retry_wait_s(flatten_wait_s)
+
+    for coin in coins:
+        first_cancel_exc: Exception | None = None
+        try:
+            await _cancel_all_orders(http, base_url, coin, account_id)
+        except Exception as exc:
+            first_cancel_exc = exc
+            logger.warning(f"cancel-all attempt 1 failed for {coin}: {exc}")
+
+        get_exc: Exception | None = None
+        remaining: list[Any] = []
+        try:
+            remaining = await _fetch_open_orders(http, base_url, coin, account_id)
+        except Exception as exc:
+            get_exc = exc
+            logger.warning(f"open orders check attempt 1 failed for {coin}: {exc}")
+
+        if first_cancel_exc is None and get_exc is None and not remaining:
+            open_orders[coin] = []
+            continue
+
+        await asyncio.sleep(retry_wait_s)
+
+        try:
+            await _cancel_all_orders(http, base_url, coin, account_id)
+        except Exception as exc:
+            errors.append(f"cancel-all retry failed for {coin}: {exc}")
+
+        try:
+            remaining = await _fetch_open_orders(http, base_url, coin, account_id)
+            open_orders[coin] = remaining
+            if remaining:
+                errors.append(f"residual open orders for {coin}: {remaining}")
+        except Exception as exc:
+            errors.append(f"postflight open orders check failed for {coin}: {exc}")
+
+    return open_orders, errors
 
 
 async def _flatten_non_flat_positions(
@@ -587,11 +694,16 @@ async def run_soak(args: argparse.Namespace) -> int:
         if args.mode != "dry-run":
             postflight_errors: list[str] = []
             postflight_positions: dict[str, float] = {}
+            postflight_open_orders: dict[str, list[Any]] = {}
             try:
                 async with aiohttp.ClientSession(timeout=timeout) as http:
                     postflight_errors.extend(
                         await _stop_running_strategies(http, base_url, args.account_id)
                     )
+                    postflight_open_orders, cancel_errors = await _cancel_all_open_orders(
+                        http, base_url, args.account_id, coins, args.flatten_wait_s,
+                    )
+                    postflight_errors.extend(cancel_errors)
                     postflight_positions, flatten_errors = await _flatten_non_flat_positions(
                         http, base_url, args.account_id, coins, args.flatten_wait_s,
                     )
@@ -606,12 +718,14 @@ async def run_soak(args: argparse.Namespace) -> int:
             }
             all_flat = (
                 all(c in postflight_positions and abs(postflight_positions[c]) <= FLAT_EPS for c in coins)
+                and all(c in postflight_open_orders and len(postflight_open_orders[c]) == 0 for c in coins)
                 and not postflight_errors
             )
             _write_json(artifact_dir / "postflight.json", {
                 "ts": time.time(),
                 "account_id": args.account_id,
                 "positions": postflight_positions,
+                "open_orders": postflight_open_orders,
                 "halt_reasons": halt_reasons,
                 "abort_reason": abort_reason,
                 "errors": postflight_errors,
