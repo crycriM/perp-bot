@@ -32,8 +32,11 @@ def test_single_account_configs_topology_and_hardened_params():
     assert eth.caps.max_position == pytest.approx(0.1)
     assert eth.caps.critical_position == pytest.approx(0.15)
     assert eth.leverage == 6
-    assert eth.gamma == pytest.approx(4.0)
-    assert eth.kappa == pytest.approx(0.5)
+    assert eth.pricing_model == "fixed"
+    assert eth.fixed_half_spread_bps == pytest.approx(8.0)
+    assert eth.maker_fee_bps == pytest.approx(1.5)
+    assert eth.min_edge_bps == pytest.approx(2.0)
+    assert eth.price_tick == pytest.approx(0.1)
     assert eth.max_market_data_age_s == pytest.approx(15.0)
 
     sol = by_coin["SOL"]
@@ -46,21 +49,35 @@ def test_single_account_configs_topology_and_hardened_params():
     assert sol.caps.max_position == pytest.approx(1.5)
     assert sol.caps.critical_position == pytest.approx(3.0)
     assert sol.leverage == 6
-    assert sol.gamma == pytest.approx(3.0)
-    assert sol.kappa == pytest.approx(0.7)
+    assert sol.pricing_model == "fixed"
+    assert sol.fixed_half_spread_bps == pytest.approx(8.0)
+    assert sol.maker_fee_bps == pytest.approx(1.5)
+    assert sol.min_edge_bps == pytest.approx(2.0)
+    assert sol.price_tick == pytest.approx(0.001)
     assert sol.max_market_data_age_s == pytest.approx(15.0)
 
 
-@pytest.mark.parametrize("coin,mid", [("ETH", 1462.0), ("SOL", 57.93)])
+@pytest.mark.parametrize("coin,mid", [("ETH", 1410.0), ("SOL", 56.30)])
 @pytest.mark.parametrize("decision", [Decision.QUOTE, Decision.WIDEN])
 def test_single_account_configs_quote_and_widen_above_min_notional(coin, mid, decision):
     by_coin = {cfg.coin: cfg for cfg in get_single_account_configs("e2_mm1")}
     cfg = by_coin[coin]
-    hist = [(0.0, mid), (900.0, mid), (1800.0, mid)]
+    hist = [(0.0, mid), (5.0, mid * 1.0002), (10.0, mid * 0.9998)]
 
     intent = build_intent(cfg, decision, "passive", mid, 0.0, hist, cfg.caps.max_position)
     assert intent is not None
     assert intent.quote is not None
+
+    # Prices must sit tightly inside Hyperliquid's oracle band (not 50%+ legacy candle spreads)
+    # and round outward onto the venue tick grid.
+    expected_bps = cfg.fixed_half_spread_bps * (cfg.widen_factor if decision == Decision.WIDEN else 1.0)
+    bid_bps = (mid - intent.quote.bid_price) / mid * 1e4
+    ask_bps = (intent.quote.ask_price - mid) / mid * 1e4
+    assert expected_bps - 1.0 <= bid_bps <= expected_bps + 2.0
+    assert expected_bps - 1.0 <= ask_bps <= expected_bps + 2.0
+    for px in (intent.quote.bid_price, intent.quote.ask_price):
+        ticks = px / cfg.price_tick
+        assert ticks == pytest.approx(round(ticks), abs=1e-9)
 
     for side_size in (intent.quote.bid_size, intent.quote.ask_size):
         steps = side_size / cfg.size_step

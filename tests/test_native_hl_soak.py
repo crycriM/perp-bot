@@ -437,3 +437,16 @@ async def test_non_flat_postflight_exits_nonzero(tmp_path, monkeypatch):
         assert postflight["passed"] is False
     finally:
         await server.stop()
+
+
+def test_parse_args_and_build_soak_configs_override_half_spread():
+    import run_native_hl_soak as soak
+
+    args = soak.parse_args(["--dry-run", "--fixed-half-spread-bps", "15.0"])
+    assert args.fixed_half_spread_bps == pytest.approx(15.0)
+
+    configs = soak.build_soak_configs(
+        args.account_id, args.coins, fixed_half_spread_bps=args.fixed_half_spread_bps,
+    )
+    assert all(cfg.pricing_model == "fixed" for cfg in configs)
+    assert all(cfg.fixed_half_spread_bps == pytest.approx(15.0) for cfg in configs)
