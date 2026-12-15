@@ -27,15 +27,22 @@ class MockOpmsServer:
         is_testnet: bool = False,
         equity: float = 350.0,
         positions: dict[str, float] | None = None,
+        open_orders: dict[str, list[dict]] | None = None,
         strategies: list[dict] | None = None,
         on_intent=None,
+        on_cancel_all=None,
     ):
         self.account_id = account_id
         self.is_testnet = is_testnet
         self.equity = equity
         self.positions: dict[str, float] = dict(positions or {"ETH": 0.0, "SOL": 0.0})
+        self.open_orders: dict[str, list[dict]] = {
+            coin: [dict(o) for o in orders]
+            for coin, orders in (open_orders or {"ETH": [], "SOL": []}).items()
+        }
         self.strategies: list[dict] = list(strategies or [])
         self.on_intent = on_intent
+        self.on_cancel_all = on_cancel_all
         self.intents: list[dict] = []
         self.stopped_strategy_ids: list[str] = []
         self.http_calls: list[tuple[str, str]] = []
@@ -50,6 +57,8 @@ class MockOpmsServer:
         app.router.add_get("/api/v1/accounts/hyperliquid/{account_id}", self._account_info)
         app.router.add_get("/api/v1/accounts/hyperliquid/{account_id}/equity", self._account_equity)
         app.router.add_get("/api/v1/positions/hyperliquid/{symbol}", self._position)
+        app.router.add_get("/api/v1/orders/hyperliquid/{symbol}", self._get_orders)
+        app.router.add_post("/api/v1/orders/hyperliquid/{symbol}/cancel-all", self._cancel_all_orders)
         app.router.add_get("/api/v1/strategies", self._list_strategies)
         app.router.add_post("/api/v1/strategies/{strategy_id}/stop", self._stop_strategy)
         app.router.add_post("/api/v1/intents", self._post_intent)
@@ -108,6 +117,41 @@ class MockOpmsServer:
             "entry_price": "0",
             "unrealized_pnl": "0",
             "margin_available": str(self.equity),
+        })
+
+    async def _get_orders(self, request: web.Request) -> web.Response:
+        self.http_calls.append(("GET", request.path))
+        symbol = request.match_info["symbol"]
+        coin = symbol[:-4] if symbol.endswith("-USD") else symbol
+        account_id = request.query.get("account_id", self.account_id)
+        orders = [dict(o) for o in self.open_orders.get(coin, [])]
+        return web.json_response({
+            "exchange": "hyperliquid",
+            "symbol": symbol,
+            "account_id": account_id,
+            "orders": orders,
+        })
+
+    async def _cancel_all_orders(self, request: web.Request) -> web.Response:
+        self.http_calls.append(("POST", request.path))
+        symbol = request.match_info["symbol"]
+        coin = symbol[:-4] if symbol.endswith("-USD") else symbol
+        account_id = request.query.get("account_id", self.account_id)
+        if self.on_cancel_all is not None:
+            result = self.on_cancel_all(self, coin, symbol, account_id)
+            if isinstance(result, tuple):
+                status, body = result
+                return web.json_response(body, status=status)
+        existing = self.open_orders.get(coin, [])
+        cancelled = [o["order_id"] for o in existing]
+        self.open_orders[coin] = []
+        return web.json_response({
+            "exchange": "hyperliquid",
+            "symbol": symbol,
+            "account_id": account_id,
+            "cancelled": cancelled,
+            "failed": [],
+            "remaining": [],
         })
 
     async def _list_strategies(self, request: web.Request) -> web.Response:
@@ -231,6 +275,7 @@ async def test_dry_run_preflight_passes_writes_artifact_and_sends_zero_intents(t
         assert preflight["passed"] is True
         assert preflight["equity"] == pytest.approx(349.0)
         assert preflight["positions"] == {"ETH": 0.0, "SOL": 0.0}
+        assert preflight["open_orders"] == {"ETH": [], "SOL": []}
     finally:
         await server.stop()
 
@@ -450,3 +495,221 @@ def test_parse_args_and_build_soak_configs_override_half_spread():
     )
     assert all(cfg.pricing_model == "fixed" for cfg in configs)
     assert all(cfg.fixed_half_spread_bps == pytest.approx(15.0) for cfg in configs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coin,order_id", [("ETH", "orphan-eth-1"), ("SOL", "orphan-sol-1")])
+async def test_preflight_fails_when_open_orders_exist(tmp_path, coin, order_id):
+    import run_native_hl_soak as soak
+
+    open_orders = {"ETH": [], "SOL": []}
+    open_orders[coin] = [{"order_id": order_id, "side": "buy", "price": "1460.0", "size": "0.015"}]
+    server = MockOpmsServer(
+        equity=350.0,
+        positions={"ETH": 0.0, "SOL": 0.0},
+        open_orders=open_orders,
+    )
+    await server.start()
+    artifact_dir = tmp_path / f"preflight_open_{coin.lower()}"
+    try:
+        rc = await soak.run_soak(soak.parse_args([
+            "--dry-run",
+            "--no-spawn",
+            "--base-url", server.base_url,
+            "--artifact-dir", str(artifact_dir),
+        ]))
+        assert rc != 0
+        assert server.intents == []
+
+        preflight = json.loads((artifact_dir / "preflight.json").read_text(encoding="utf-8"))
+        assert preflight["passed"] is False
+        assert preflight["open_orders"][coin] == [order_id]
+        assert any(coin in err for err in preflight["errors"])
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_teardown_cancels_orphan_orders_even_without_running_strategies(tmp_path, monkeypatch):
+    import run_native_hl_soak as soak
+
+    monkeypatch.setenv("OPMS_NATIVE_MAINNET", "confirm")
+    monkeypatch.setenv("OPMS_NATIVE_PLACE_ORDERS", "confirm")
+
+    def on_intent(srv: MockOpmsServer, payload: dict):
+        # Simulate strategy entering FAILED on cancel timeout while 2 ETH orders remain resting
+        coin = payload["coin"]
+        if coin == "ETH" and not srv.open_orders["ETH"]:
+            srv.strategies = [{
+                "strategy_id": "strat-eth-failed",
+                "account_id": srv.account_id,
+                "status": "failed",
+            }]
+            srv.open_orders["ETH"] = [
+                {"order_id": "eth-orphan-1"},
+                {"order_id": "eth-orphan-2"},
+            ]
+        return 200, {"status": "accepted", "strategy_id": f"strat-{coin.lower()}"}
+
+    server = MockOpmsServer(equity=350.0, positions={"ETH": 0.0, "SOL": 0.0}, on_intent=on_intent)
+    await server.start()
+    artifact_dir = tmp_path / "orphan_cancel"
+    try:
+        rc = await asyncio.wait_for(
+            soak.run_soak(soak.parse_args([
+                "--live",
+                "--no-spawn",
+                "--base-url", server.base_url,
+                "--ws-base-url", server.ws_base_url,
+                "--artifact-dir", str(artifact_dir),
+                "--duration-s", "0.2",
+                "--tick-s", "0.05",
+                "--monitor-s", "0.5",
+                "--flatten-wait-s", "0.01",
+            ])),
+            timeout=3.0,
+        )
+        assert rc == 0
+        assert server.stopped_strategy_ids == []
+
+        # Verify cancel-all ran after strategy stop check and before teardown position check
+        cancel_calls = [
+            idx for idx, call in enumerate(server.http_calls)
+            if call == ("POST", "/api/v1/orders/hyperliquid/ETH-USD/cancel-all")
+        ]
+        assert len(cancel_calls) == 1
+        last_stop_list_idx = max(
+            idx for idx, call in enumerate(server.http_calls)
+            if call == ("GET", "/api/v1/strategies")
+        )
+        last_eth_pos_idx = max(
+            idx for idx, call in enumerate(server.http_calls)
+            if call == ("GET", "/api/v1/positions/hyperliquid/ETH-USD")
+        )
+        assert last_stop_list_idx < cancel_calls[0] < last_eth_pos_idx
+
+        postflight = json.loads((artifact_dir / "postflight.json").read_text(encoding="utf-8"))
+        assert postflight["passed"] is True
+        assert postflight["open_orders"] == {"ETH": [], "SOL": []}
+        assert postflight["positions"] == {"ETH": 0.0, "SOL": 0.0}
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_teardown_fails_postflight_when_orphan_order_survives_cancel_retry(tmp_path, monkeypatch):
+    import run_native_hl_soak as soak
+
+    monkeypatch.setenv("OPMS_NATIVE_MAINNET", "confirm")
+    monkeypatch.setenv("OPMS_NATIVE_PLACE_ORDERS", "confirm")
+
+    def on_intent(srv: MockOpmsServer, payload: dict):
+        if payload["coin"] == "ETH" and not srv.open_orders["ETH"]:
+            srv.open_orders["ETH"] = [{"order_id": "stuck-eth-1"}]
+        return 200, {"status": "accepted", "strategy_id": f"strat-{payload['coin'].lower()}"}
+
+    def on_cancel_all(srv: MockOpmsServer, coin: str, symbol: str, account_id: str):
+        if coin == "ETH":
+            # Venue rejects cancel on ETH; order remains open after both attempts
+            return 200, {
+                "exchange": "hyperliquid",
+                "symbol": symbol,
+                "account_id": account_id,
+                "cancelled": [],
+                "failed": ["stuck-eth-1"],
+                "remaining": ["stuck-eth-1"],
+            }
+        return None
+
+    server = MockOpmsServer(
+        equity=350.0,
+        positions={"ETH": 0.0, "SOL": 0.0},
+        on_intent=on_intent,
+        on_cancel_all=on_cancel_all,
+    )
+    await server.start()
+    artifact_dir = tmp_path / "stuck_order"
+    try:
+        rc = await asyncio.wait_for(
+            soak.run_soak(soak.parse_args([
+                "--live",
+                "--no-spawn",
+                "--base-url", server.base_url,
+                "--ws-base-url", server.ws_base_url,
+                "--artifact-dir", str(artifact_dir),
+                "--duration-s", "0.2",
+                "--tick-s", "0.05",
+                "--monitor-s", "0.5",
+                "--flatten-wait-s", "0.01",
+            ])),
+            timeout=3.0,
+        )
+        assert rc != 0
+
+        eth_cancels = [
+            call for call in server.http_calls
+            if call == ("POST", "/api/v1/orders/hyperliquid/ETH-USD/cancel-all")
+        ]
+        assert len(eth_cancels) == 2
+
+        postflight = json.loads((artifact_dir / "postflight.json").read_text(encoding="utf-8"))
+        assert postflight["passed"] is False
+        assert postflight["positions"] == {"ETH": 0.0, "SOL": 0.0}
+        assert postflight["open_orders"]["ETH"] == ["stuck-eth-1"]
+        assert postflight["open_orders"]["SOL"] == []
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_teardown_retries_cancel_all_on_transient_429_and_passes(tmp_path, monkeypatch):
+    import run_native_hl_soak as soak
+
+    monkeypatch.setenv("OPMS_NATIVE_MAINNET", "confirm")
+    monkeypatch.setenv("OPMS_NATIVE_PLACE_ORDERS", "confirm")
+
+    cancel_attempts = {"ETH": 0}
+
+    def on_intent(srv: MockOpmsServer, payload: dict):
+        if payload["coin"] == "ETH" and not srv.open_orders["ETH"]:
+            srv.open_orders["ETH"] = [{"order_id": "eth-429-1"}]
+        return 200, {"status": "accepted", "strategy_id": f"strat-{payload['coin'].lower()}"}
+
+    def on_cancel_all(srv: MockOpmsServer, coin: str, symbol: str, account_id: str):
+        if coin == "ETH":
+            cancel_attempts["ETH"] += 1
+            if cancel_attempts["ETH"] == 1:
+                return 429, {"detail": "rate_limit_circuit_open"}
+        return None
+
+    server = MockOpmsServer(
+        equity=350.0,
+        positions={"ETH": 0.0, "SOL": 0.0},
+        on_intent=on_intent,
+        on_cancel_all=on_cancel_all,
+    )
+    await server.start()
+    artifact_dir = tmp_path / "retry_429"
+    try:
+        rc = await asyncio.wait_for(
+            soak.run_soak(soak.parse_args([
+                "--live",
+                "--no-spawn",
+                "--base-url", server.base_url,
+                "--ws-base-url", server.ws_base_url,
+                "--artifact-dir", str(artifact_dir),
+                "--duration-s", "0.2",
+                "--tick-s", "0.05",
+                "--monitor-s", "0.5",
+                "--flatten-wait-s", "0.01",
+            ])),
+            timeout=3.0,
+        )
+        assert rc == 0
+        assert cancel_attempts["ETH"] == 2
+
+        postflight = json.loads((artifact_dir / "postflight.json").read_text(encoding="utf-8"))
+        assert postflight["passed"] is True
+        assert postflight["open_orders"] == {"ETH": [], "SOL": []}
+    finally:
+        await server.stop()
