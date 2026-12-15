@@ -667,3 +667,62 @@ async def test_keeper_quote_payload_carries_post_only_required(decision):
     await client.send_intent(intent)
 
     assert session.post.call_args.kwargs["json"]["quote"]["post_only_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_keeper_halts_immediately_on_409_unreconciled(caplog):
+    import asyncio
+    import logging
+    from perp_bot.opms_client import OpmsUnreconciledError
+
+    client = FakeOpmsClient(snapshots(drift=10.0))
+    keeper = make_keeper(client)
+    keeper.tick_s = 10.0  # ensure start() exits immediately without waiting tick_s
+    assert keeper.halted is False
+    assert keeper.halt_reason is None
+
+    async def fail_409(intent):
+        client.sends.append(intent)
+        raise OpmsUnreconciledError("OPMS rejected intent (409): stop_unconfirmed")
+
+    client.send_intent = fail_409
+    with caplog.at_level(logging.CRITICAL):
+        await asyncio.wait_for(keeper.start(), timeout=1.0)
+
+    assert keeper.halted is True
+    assert "stop_unconfirmed" in (keeper.halt_reason or "")
+    assert keeper._running is False
+    assert keeper._tick_errors == 0
+    # Only the single failed intent was attempted; no retries and no _pull_quotes() intent
+    assert len(client.sends) == 1
+    assert client.sends[0].quote is not None
+    assert any(r.levelno == logging.CRITICAL for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_keeper_halts_immediately_on_422_intent_rejected(caplog):
+    import asyncio
+    import logging
+    from perp_bot.opms_client import OpmsIntentRejectedError
+
+    client = FakeOpmsClient(snapshots(drift=10.0))
+    keeper = make_keeper(client)
+    keeper.tick_s = 10.0
+
+    attempted = []
+
+    async def fail_422(intent):
+        attempted.append(intent)
+        if intent.quote is not None:
+            raise OpmsIntentRejectedError("OPMS rejected intent (422): post_only_unsupported")
+
+    client.send_intent = fail_422
+    with caplog.at_level(logging.CRITICAL):
+        await asyncio.wait_for(keeper.start(), timeout=1.0)
+
+    assert keeper.halted is True
+    assert "post_only_unsupported" in (keeper.halt_reason or "")
+    assert keeper._running is False
+    assert keeper._tick_errors == 0
+    assert sum(1 for i in attempted if i.quote is not None) == 1
+    assert any(r.levelno == logging.CRITICAL for r in caplog.records)

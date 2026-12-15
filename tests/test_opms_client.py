@@ -351,6 +351,32 @@ async def test_send_intent_refuses_invalid_intent_and_http_errors():
 
 
 @pytest.mark.asyncio
+async def test_send_intent_raises_typed_409_and_422_errors():
+    from mm_core.contracts import ExecIntent, QuoteSpec
+    from perp_bot.opms_client import OpmsIntentRejectedError, OpmsUnreconciledError
+
+    ok = ExecIntent("hl", "BTC", 0.0, QuoteSpec(1.0, 2.0, 1.0, 1.0))
+
+    client = make_client()
+    mock_session = AsyncMock()
+    mock_session.closed = False
+    client._session = mock_session
+
+    mock_session.post = lambda url, json=None: json_response({"detail": "stop_unconfirmed"}, status=409)
+    with pytest.raises(OpmsUnreconciledError, match="409"):
+        await client.send_intent(ok)
+
+    mock_session.post = lambda url, json=None: json_response({"detail": "post_only_unsupported"}, status=422)
+    with pytest.raises(OpmsIntentRejectedError, match="422"):
+        await client.send_intent(ok)
+
+    mock_session.post = lambda url, json=None: json_response({"detail": "server_error"}, status=500)
+    with pytest.raises(RuntimeError, match="500") as exc_info:
+        await client.send_intent(ok)
+    assert not isinstance(exc_info.value, (OpmsUnreconciledError, OpmsIntentRejectedError))
+
+
+@pytest.mark.asyncio
 async def test_get_positions_rejects_unknown_side():
     client = make_client()
     mock_session = AsyncMock()
