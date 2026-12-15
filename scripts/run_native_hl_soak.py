@@ -57,6 +57,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--tick-s", type=float, default=5.0)
     ap.add_argument("--monitor-s", type=float, default=10.0)
     ap.add_argument("--flatten-wait-s", type=float, default=0.5)
+    ap.add_argument("--fixed-half-spread-bps", type=float, default=None)
     ap.add_argument("--testnet", action="store_true", default=False)
     ap.add_argument("--base-url", default=None)
     ap.add_argument("--ws-base-url", default=None)
@@ -94,7 +95,12 @@ def check_live_safety_gate(mode: str, testnet: bool) -> str | None:
     return None
 
 
-def build_soak_configs(account_id: str, coins: list[str]) -> list[PerpPairConfig]:
+def build_soak_configs(
+    account_id: str,
+    coins: list[str],
+    *,
+    fixed_half_spread_bps: float | None = None,
+) -> list[PerpPairConfig]:
     """Build and validate single-account flat ETH/SOL configs matching the soak profile."""
     requested = [c.upper() for c in coins]
     available = {cfg.coin.upper(): cfg for cfg in get_single_account_configs(account_id=account_id)}
@@ -107,7 +113,11 @@ def build_soak_configs(account_id: str, coins: list[str]) -> list[PerpPairConfig
         cfg = available[coin]
         gate = dataclasses.replace(cfg.gate, regime_stop=False)
         risk = dataclasses.replace(cfg.risk, toxic_markout_bps=None, gate=gate)
-        configs.append(dataclasses.replace(cfg, target_inventory=0.0, gate=gate, risk=risk))
+        overrides: dict[str, Any] = {"target_inventory": 0.0, "gate": gate, "risk": risk}
+        if fixed_half_spread_bps is not None:
+            overrides["pricing_model"] = "fixed"
+            overrides["fixed_half_spread_bps"] = fixed_half_spread_bps
+        configs.append(dataclasses.replace(cfg, **overrides))
     return validate_account_topology(configs)
 
 
@@ -440,7 +450,11 @@ async def run_soak(args: argparse.Namespace) -> int:
         logger.error(reason)
         return 2
 
-    configs = build_soak_configs(args.account_id, args.coins)
+    configs = build_soak_configs(
+        args.account_id,
+        args.coins,
+        fixed_half_spread_bps=args.fixed_half_spread_bps,
+    )
     coins = [cfg.coin for cfg in configs]
     base_url, ws_base_url = _derive_urls(args)
 

@@ -15,15 +15,24 @@ from perp_bot.config import PerpPairConfig
 
 
 def get_single_account_configs(account_id: str = "e2_mm1") -> list[PerpPairConfig]:
-    """Return flat-target ETH/SOL configs on one net cross-margin subaccount."""
+    """Return flat-target ETH/SOL configs on one net cross-margin subaccount.
+
+    Uses fixed-spread pricing with Hyperliquid venue ticks and fee+edge floor
+    so quotes sit cleanly inside Hyperliquid's oracle band rather than using
+    legacy 15m-candle Guéant parameters.
+    """
     return [
         PerpPairConfig(
             coin="ETH",
             exchange="hyperliquid",
             account_id=account_id,
-            gamma=4.0,
-            kappa=0.5,
+            pricing_model="fixed",
+            fixed_half_spread_bps=8.0,
+            maker_fee_bps=1.5,
+            min_edge_bps=2.0,
+            quote_post_only_buffer_bps=1.0,
             quote_size=0.015,
+            price_tick=0.1,
             size_step=0.0001,
             min_quote_notional=10.0,
             target_inventory=0.0,
@@ -35,9 +44,13 @@ def get_single_account_configs(account_id: str = "e2_mm1") -> list[PerpPairConfi
             coin="SOL",
             exchange="hyperliquid",
             account_id=account_id,
-            gamma=3.0,
-            kappa=0.7,
+            pricing_model="fixed",
+            fixed_half_spread_bps=8.0,
+            maker_fee_bps=1.5,
+            min_edge_bps=2.0,
+            quote_post_only_buffer_bps=1.0,
             quote_size=0.3,
+            price_tick=0.001,
             size_step=0.01,
             min_quote_notional=10.0,
             target_inventory=0.0,
