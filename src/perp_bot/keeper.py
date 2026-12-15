@@ -329,8 +329,6 @@ class Keeper:
 
     async def stop(self):
         self._running = False
-        self.halted: bool = False
-        self.halt_reason: str | None = None
         await self.client.stop()
         if self._decision_log is not None:
             self._decision_log.close()
