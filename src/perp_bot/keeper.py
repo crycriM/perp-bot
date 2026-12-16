@@ -275,7 +275,7 @@ class Keeper:
         """Reconcile local inventory with the authoritative OPMS snapshot."""
         pos = positions.get(self.config.coin) if positions else None
         if pos is not None:
-            if pos.position != self._inventory.position:
+            if abs(pos.position - self._inventory.position) >= 1e-12:
                 logger.warning(
                     f"Inventory drift: local={self._inventory.position} "
                     f"opms={pos.position} — adopting OPMS value"
