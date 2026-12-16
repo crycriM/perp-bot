@@ -726,3 +726,30 @@ async def test_keeper_halts_immediately_on_422_intent_rejected(caplog):
     assert keeper._tick_errors == 0
     assert sum(1 for i in attempted if i.quote is not None) == 1
     assert any(r.levelno == logging.CRITICAL for r in caplog.records)
+
+
+def test_apply_positions_ignores_float_rounding_drift_warning(caplog):
+    import logging
+
+    client = FakeOpmsClient(snapshots(drift=10.0))
+    keeper = make_keeper(client)
+    coin = keeper.config.coin
+
+    # Float rounding noise (e.g. 0.3 + 0.3 + 0.3 = 0.8999999999999999 vs 0.9)
+    keeper._inventory.position = 0.3 + 0.3 + 0.3
+    with caplog.at_level(logging.WARNING, logger="perp_bot.keeper"):
+        keeper._apply_positions(
+            {coin: Position(coin=coin, position=0.9, equity=350.0, margin_available=340.0)}
+        )
+    assert keeper._inventory.position == 0.9
+    assert not any("Inventory drift" in r.getMessage() for r in caplog.records)
+
+    # Genuine drift still warns
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="perp_bot.keeper"):
+        keeper._apply_positions(
+            {coin: Position(coin=coin, position=1.2, equity=350.0, margin_available=340.0)}
+        )
+    assert keeper._inventory.position == 1.2
+    assert any("Inventory drift" in r.getMessage() for r in caplog.records)
+
