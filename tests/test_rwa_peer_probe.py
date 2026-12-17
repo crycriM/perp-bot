@@ -34,7 +34,7 @@ def test_paired_poll_runs_all_sources_concurrently_and_emits_rows():
         async def fake_poll(session, symbol):
             nonlocal count
             count += 1
-            if count == 4:
+            if count == 8:
                 raise asyncio.CancelledError
             return {"symbol": symbol, "error": None, "channel": "rest", "recv_ns": 1,
                     "mono_ns": 1, "exchange_ms": None, "latency_ns": 0, "bids": [], "asks": []}
@@ -48,7 +48,7 @@ def test_paired_poll_runs_all_sources_concurrently_and_emits_rows():
                 pass
         finally:
             rwa_peer_probe.poll_once = original
-        assert count >= 4
+        assert count >= 8
         assert len(events) >= 4
 
     asyncio.run(scenario())
