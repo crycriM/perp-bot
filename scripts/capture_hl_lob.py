@@ -18,7 +18,20 @@ MAINNET_WS = "wss://api.hyperliquid.xyz/ws"
 DEFAULT_COINS = (
     "ETH", "BTC", "SOL", "NEAR", "AAVE", "ENA", "AVAX", "VVV",
     "HYPE", "ONDO", "CRV", "ETHFI", "ZRO", "SUI", "AERO",
+    # HIP-3 (xyz dex) RWA selection matching Lighter capture & equivalence universe:
+    # XAU->xyz:GOLD, XAG->xyz:SILVER, CRCL->xyz:CRCL, COIN->xyz:COIN,
+    # QQQ->xyz:XYZ100, NVDA->xyz:NVDA, TSLA->xyz:TSLA
+    "xyz:GOLD", "xyz:SILVER", "xyz:CRCL", "xyz:COIN", "xyz:XYZ100",
+    "xyz:NVDA", "xyz:TSLA",
 )
+
+
+def _normalize_coin(raw: str) -> str:
+    """Normalize HL perp symbols while preserving lowercase HIP-3 dex prefixes."""
+    if ":" in raw:
+        dex, sym = raw.split(":", 1)
+        return f"{dex.lower()}:{sym.upper()}"
+    return raw.upper()
 
 
 def _capture_duration(duration: float, planned_end_ts: Optional[float], now_ts: float) -> float:
@@ -170,7 +183,7 @@ def main() -> int:
     args = parser.parse_args()
     if not 0 < args.duration <= 86400:
         parser.error("--duration must be in (0, 86400]")
-    coins = list(dict.fromkeys(coin.upper() for coin in args.coins))
+    coins = list(dict.fromkeys(_normalize_coin(coin) for coin in args.coins))
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     output = args.output or Path("data") / f"hl_lob_{stamp}"
     summary = asyncio.run(

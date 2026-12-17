@@ -14,7 +14,13 @@ py="$repo_root/.venv/bin/python"
 if [ -n "${HL_CAPTURE_SYMBOLS:-}" ]; then
     read -r -a symbols <<< "$HL_CAPTURE_SYMBOLS"
 else
-    symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE ONDO CRV ETHFI ZRO SUI AERO)
+    # 15 HL crypto perps + 7 HIP-3 (xyz dex) RWAs matching Lighter universe
+    # (XAU->xyz:GOLD, XAG->xyz:SILVER, CRCL->xyz:CRCL, COIN->xyz:COIN,
+    #  QQQ->xyz:XYZ100, NVDA->xyz:NVDA, TSLA->xyz:TSLA)
+    symbols=(
+        ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE ONDO CRV ETHFI ZRO SUI AERO
+        xyz:GOLD xyz:SILVER xyz:CRCL xyz:COIN xyz:XYZ100 xyz:NVDA xyz:TSLA
+    )
 fi
 root="${HL_DAILY_ROOT:-data/hl_daily}"
 mkdir -p "$root"
