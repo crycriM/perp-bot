@@ -30,7 +30,13 @@ def test_hl_offload_moves_only_done_segments(tmp_path):
 
     done_seg = remote / REMOTE / "hl_lob_20261217T000000"
     (done_seg / "rules").mkdir(parents=True)
-    for f in ("events.jsonl.gz", "summary.json", "rules/funding_summary.json", "DONE"):
+    for f in (
+        "events.jsonl.gz",
+        "summary.json",
+        "rules/funding_summary.json",
+        "rules/xyz:GOLD_funding.csv",
+        "DONE",
+    ):
         (done_seg / f).write_text("x")
 
     open_seg = remote / REMOTE / "hl_lob_20261218T000000"

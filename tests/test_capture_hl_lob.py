@@ -106,3 +106,19 @@ async def test_capture_writes_gzipped_events_and_planned_end_summary(tmp_path):
     assert "planned_end_ts" in summary
     assert json.loads((out_dir / "summary.json").read_text())["passed"] is True
 
+
+def test_normalize_coin_preserves_lowercase_hip3_dex_prefix():
+    assert capture_hl_lob._normalize_coin("eth") == "ETH"
+    assert capture_hl_lob._normalize_coin("xyz:gold") == "xyz:GOLD"
+    assert capture_hl_lob._normalize_coin("XYZ:Xyz100") == "xyz:XYZ100"
+    assert subscription_messages(["ETH", "xyz:GOLD"])[-3:] == [
+        {"method": "subscribe", "subscription": {"type": ch, "coin": "xyz:GOLD"}}
+        for ch in ("l2Book", "bbo", "trades")
+    ]
+    counts = {"xyz:GOLD": {"books": 0, "bbos": 0, "trades": 0}}
+    _count_message(counts, {"channel": "l2Book", "data": {"coin": "xyz:GOLD"}})
+    _count_message(counts, {"channel": "bbo", "data": {"coin": "xyz:GOLD"}})
+    _count_message(counts, {"channel": "trades", "data": [{"coin": "xyz:GOLD"}]})
+    assert counts == {"xyz:GOLD": {"books": 1, "bbos": 1, "trades": 1}}
+
+
