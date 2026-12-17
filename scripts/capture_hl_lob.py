@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gzip
 import json
+import signal
 import time
 from pathlib import Path
+from typing import Optional
 
 import aiohttp
 
 
 MAINNET_WS = "wss://api.hyperliquid.xyz/ws"
+DEFAULT_COINS = (
+    "ETH", "BTC", "SOL", "NEAR", "AAVE", "ENA", "AVAX", "VVV",
+    "HYPE", "ONDO", "CRV", "ETHFI", "ZRO", "SUI", "AERO",
+)
+
+
+def _capture_duration(duration: float, planned_end_ts: Optional[float], now_ts: float) -> float:
+    if planned_end_ts is None:
+        return duration
+    remaining = planned_end_ts - now_ts
+    if remaining <= 0:
+        raise ValueError("planned_end_ts must be in the future")
+    return min(duration, remaining)
 
 
 def subscription_messages(coins: list[str]) -> list[dict]:
@@ -40,56 +56,101 @@ def _count_message(counts: dict, message: dict) -> None:
                 counts[coin]["trades"] += 1
 
 
-async def capture(coins: list[str], duration: float, output_dir: Path) -> dict:
+async def capture(
+    coins: list[str],
+    duration: float,
+    output_dir: Path,
+    *,
+    planned_end_ts: Optional[float] = None,
+) -> dict:
+    duration = _capture_duration(duration, planned_end_ts, time.time())
     output_dir.mkdir(parents=True, exist_ok=False)
-    stream_path = output_dir / "events.jsonl"
+    stream_path = output_dir / "events.jsonl.gz"
     started_ms = int(time.time() * 1000)
-    deadline = asyncio.get_running_loop().time() + duration
+    duration = _capture_duration(duration, planned_end_ts, started_ms / 1000.0)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + duration
     counts = {coin: {"books": 0, "bbos": 0, "trades": 0} for coin in coins}
     connections = 0
     errors = []
     backoff = 1.0
+    stop_requested = False
+
+    def _request_stop() -> None:
+        nonlocal deadline, stop_requested
+        stop_requested = True
+        deadline = loop.time()
+
+    registered_signals: list[signal.Signals] = []
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _request_stop)
+            registered_signals.append(sig)
+        except (NotImplementedError, RuntimeError):
+            pass
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=None)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        with stream_path.open("a") as stream:
-            while asyncio.get_running_loop().time() < deadline:
-                try:
-                    async with session.ws_connect(MAINNET_WS, autoclose=True) as ws:
-                        connections += 1
-                        backoff = 1.0
-                        for subscription in subscription_messages(coins):
-                            await ws.send_json(subscription)
-                        while asyncio.get_running_loop().time() < deadline:
-                            remaining = deadline - asyncio.get_running_loop().time()
-                            try:
-                                message = await ws.receive(timeout=min(45.0, remaining))
-                            except asyncio.TimeoutError:
-                                await ws.send_json({"method": "ping"})
-                                continue
-                            if message.type == aiohttp.WSMsgType.TEXT:
-                                payload = json.loads(message.data)
-                                record = {"received_at_ms": int(time.time() * 1000), **payload}
-                                stream.write(json.dumps(record, separators=(",", ":")) + "\n")
-                                stream.flush()
-                                _count_message(counts, payload)
-                            elif message.type in {
-                                aiohttp.WSMsgType.CLOSE,
-                                aiohttp.WSMsgType.CLOSED,
-                                aiohttp.WSMsgType.ERROR,
-                            }:
-                                break
-                except Exception as exc:
-                    errors.append(f"{type(exc).__name__}: {exc}")
-                if asyncio.get_running_loop().time() < deadline:
-                    await asyncio.sleep(min(backoff, deadline - asyncio.get_running_loop().time()))
-                    backoff = min(backoff * 2, 20.0)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            with gzip.open(stream_path, "at", compresslevel=6) as stream:
+                last_flush = loop.time()
+                while loop.time() < deadline:
+                    try:
+                        async with session.ws_connect(MAINNET_WS, autoclose=True) as ws:
+                            connections += 1
+                            backoff = 1.0
+                            for subscription in subscription_messages(coins):
+                                await ws.send_json(subscription)
+                            last_rx = loop.time()
+                            while loop.time() < deadline:
+                                remaining = deadline - loop.time()
+                                if remaining <= 0:
+                                    break
+                                try:
+                                    message = await ws.receive(timeout=min(1.0, remaining))
+                                except asyncio.TimeoutError:
+                                    now = loop.time()
+                                    if now - last_rx >= 45.0:
+                                        await ws.send_json({"method": "ping"})
+                                        last_rx = now
+                                    if now - last_flush >= 5.0:
+                                        stream.flush()
+                                        last_flush = now
+                                    continue
+                                last_rx = loop.time()
+                                if message.type == aiohttp.WSMsgType.TEXT:
+                                    payload = json.loads(message.data)
+                                    record = {"received_at_ms": int(time.time() * 1000), **payload}
+                                    stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+                                    _count_message(counts, payload)
+                                    if last_rx - last_flush >= 5.0:
+                                        stream.flush()
+                                        last_flush = last_rx
+                                elif message.type in {
+                                    aiohttp.WSMsgType.CLOSE,
+                                    aiohttp.WSMsgType.CLOSED,
+                                    aiohttp.WSMsgType.ERROR,
+                                }:
+                                    break
+                    except Exception as exc:
+                        errors.append(f"{type(exc).__name__}: {exc}")
+                    stream.flush()
+                    last_flush = loop.time()
+                    if loop.time() < deadline:
+                        await asyncio.sleep(min(backoff, deadline - loop.time()))
+                        backoff = min(backoff * 2, 20.0)
+    finally:
+        for sig in registered_signals:
+            loop.remove_signal_handler(sig)
 
     summary = {
         "coins": coins,
+        "symbols": coins,
         "duration_s": duration,
+        "planned_end_ts": planned_end_ts,
         "started_at_ms": started_ms,
         "finished_at_ms": int(time.time() * 1000),
+        "stopped_by_signal": stop_requested,
         "connections": connections,
         "counts": counts,
         "errors": errors,
@@ -104,6 +165,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("coins", nargs="+", help="Hyperliquid symbols")
     parser.add_argument("--duration", type=float, default=3600.0)
+    parser.add_argument("--planned-end-ts", type=float, default=None)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if not 0 < args.duration <= 86400:
@@ -111,7 +173,9 @@ def main() -> int:
     coins = list(dict.fromkeys(coin.upper() for coin in args.coins))
     stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
     output = args.output or Path("data") / f"hl_lob_{stamp}"
-    summary = asyncio.run(capture(coins, args.duration, output))
+    summary = asyncio.run(
+        capture(coins, args.duration, output, planned_end_ts=args.planned_end_ts)
+    )
     print(json.dumps(summary, indent=2))
     return 0 if summary["passed"] else 1
 
