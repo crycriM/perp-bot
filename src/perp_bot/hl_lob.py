@@ -1,4 +1,4 @@
-"""Parse captured Hyperliquid L2/trade JSONL into replay objects."""
+"""Load L2/trade JSONL captures and historical Hyperliquid L2 Parquet books."""
 
 from __future__ import annotations
 
@@ -93,9 +93,73 @@ class BookOverlay:
                 (ask,) + tuple(x for x in self._asks if x[0] > ask[0]))
 
 
+def _validate_book(bids, asks, source):
+    if (not bids or not asks
+            or any(not math.isfinite(p) or not math.isfinite(s) or p <= 0 or s <= 0 for p, s in bids + asks)
+            or bids[0][0] >= asks[0][0]
+            or list(bids) != sorted(bids, reverse=True) or list(asks) != sorted(asks)):
+        raise ValueError(f"invalid/crossed/unsorted book for {source}")
+
+
+def _replay_data(coin, books, trades=()) -> LobReplayData:
+    snapshots = tuple(MarketSnapshot(
+        venue="hyperliquid", coin=coin, ts=book.ts, mid=book.mid,
+    ) for book in books)
+    return LobReplayData(snapshots, tuple(books), trades)
+
+
+def _parquet_side(values):
+    # hlda.hist pads shallow books with trailing (null, null) pairs.
+    levels = []
+    for i, (price, size) in enumerate(zip(values[::2], values[1::2])):
+        if price is None and size is None:
+            continue
+        if i != len(levels) or price is None or size is None:
+            raise ValueError("incomplete or non-contiguous depth")
+        levels.append((float(price), float(size)))
+    return tuple(levels)
+
+
+def _load_hl_parquet(path: Path, coin: str) -> LobReplayData:
+    try:
+        import polars as pl
+    except ImportError as exc:
+        raise ImportError("Install perp_bot[parquet] to read historical L2 books") from exc
+
+    # The archive has no coin column. Its parent directory identifies the market.
+    if path.parent.name.upper() != coin:
+        raise ValueError(f"expected a {coin} partition, got {path}")
+    frame = pl.read_parquet(path)
+    columns = ["time"] + [
+        f"{side}{field}{i}" for side in "ba" for i in range(5) for field in ("px", "sz")
+    ]
+    missing = set(columns) - set(frame.columns)
+    if missing:
+        raise ValueError(f"{path}: missing L2 columns {sorted(missing)}")
+
+    # Older hourly shards overlap. Remove exact repeats, preserving ties in source order.
+    rows = frame.select(columns).unique(keep="first", maintain_order=True).sort("time", maintain_order=True)
+    books = []
+    for row in rows.iter_rows():
+        time_ms = row[0]
+        if not isinstance(time_ms, int) or time_ms <= 0:
+            raise ValueError(f"{path}: invalid L2 time {time_ms!r}")
+        try:
+            bids = _parquet_side(row[1:11])
+            asks = _parquet_side(row[11:])
+            _validate_book(bids, asks, coin)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{path} at {time_ms}: {exc}") from exc
+        books.append(BacktestBook(ts=time_ms / 1000, bids=bids, asks=asks))
+    return _replay_data(coin, books)
+
+
 def load_lob_capture(path: Path, coin: str) -> LobReplayData:
-    """Load one coin, excluding subscription-backfill trades outside book time."""
+    """Load a JSONL[.gz] capture or one <coin>/YYYYMMDD.parquet L2 archive file."""
     coin = coin.upper()
+    if path.suffix == ".parquet":
+        return _load_hl_parquet(path, coin)
+
     books: list[BacktestBook] = []
     trades_by_id: dict[object, Backtrade] = {}
     overlay = BookOverlay()
@@ -116,10 +180,7 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
                     continue
                 bids = tuple((float(level["px"]), float(level["sz"])) for level in levels[0])
                 asks = tuple((float(level["px"]), float(level["sz"])) for level in levels[1])
-                if (any(not math.isfinite(p) or not math.isfinite(s) or p <= 0 or s <= 0 for p, s in bids + asks)
-                        or bids[0][0] >= asks[0][0]
-                        or list(bids) != sorted(bids, reverse=True) or list(asks) != sorted(asks)):
-                    raise ValueError(f"invalid/crossed/unsorted book for {coin}")
+                _validate_book(bids, asks, coin)
                 add_book(data["time"], record.get("received_at_ms"), *overlay.on_l2(data["time"], bids, asks))
             elif channel == "bbo" and isinstance(data, dict) and data.get("coin") == coin:
                 bid, ask = (None if not lvl else (float(lvl["px"]), float(lvl["sz"])) for lvl in data["bbo"])
@@ -151,7 +212,4 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
         (trade for trade in trades_by_id.values() if start <= trade.ts <= end),
         key=lambda trade: trade.ts,
     ))
-    snapshots = tuple(MarketSnapshot(
-        venue="hyperliquid", coin=coin, ts=book.ts, mid=book.mid,
-    ) for book in books)
-    return LobReplayData(snapshots, tuple(books), trades)
+    return _replay_data(coin, books, trades)
