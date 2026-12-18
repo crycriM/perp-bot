@@ -13,8 +13,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.4.0", "pytest-asyncio>=1.4.0"]
+dev = ["pytest>=7.4.0", "pytest-asyncio>=1.4.0", "polars>=1.0"]
 fetch = ["hyperliquid-python-sdk>=0.4.0"]
+parquet = ["polars>=1.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

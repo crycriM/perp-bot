@@ -56,6 +56,34 @@ The generic replay gate requires net edge > 2 bps, markout ratio < 0.5, max
 drawdown < 5%, and peak initial-margin fraction < 50%. Replay uses an
 initial-margin proxy and reports liquidations as unknown.
 
+### Historical Hyperliquid L2 books
+
+`load_lob_capture` accepts daily Parquet files from
+`hl-dangling-orders-research` alongside JSONL and gzipped JSONL captures.
+The `dev` extra includes Polars. For a runtime install, use
+`python -m pip install -e '.[parquet]'`.
+
+Run this from the perp-bot checkout with the local project layout.
+
+```python
+from pathlib import Path
+from perp_bot.hl_lob import load_lob_capture
+
+root = Path("../../hl-dangling-orders-research/data/hist/l2")
+data = load_lob_capture(root / "SOL" / "20261029.parquet", "SOL")
+print(len(data.books), data.snapshots[0].mid)  # 16032 102.375
+```
+
+Keep the `<COIN>/YYYYMMDD.parquet` layout because the directory identifies
+the coin. Process one file at a time for long ranges. The loader preserves
+up to five levels per side, removes exact repeats within each file, and
+orders books by exchange time in seconds. To replay depth, pass each book
+to `Backtest.add_book`, which also adds its mid snapshot.
+
+These files contain no local receipt timestamps or trades. The loader leaves
+`book.exchange_ts` unset and returns `data.trades == ()`. Supply a separate
+trade stream for fill simulation.
+
 ### OPMS shadow and rollout
 
 Start the native OPMS service with the intended account configured. A bounded
