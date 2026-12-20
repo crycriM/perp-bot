@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import argparse
+import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -13,6 +16,8 @@ from mm_core.regime import GateConfig
 from mm_core.risk_policy import RiskConfig
 from perp_bot.lob_calibration import compute_min_edge_bps, replay_candidate
 import select_lighter
+from perp_bot.hl_lob import load_lob_capture
+import split_lighter_day
 
 HOLDOUT_ROOTS = (
     Path("/media/christian/Data2/lighter_lob_holdout"),
@@ -128,6 +133,13 @@ def plan_market(market: str, v1_dir: str | Path) -> dict[str, Any]:
 def candidate_policy(config: dict, plan: dict, rule: dict) -> dict[str, Any]:
     """Build replay policy, preserving v1 common policy for C1."""
     policy = dict(plan["policy"])
+    if config["floor"] == "v1":
+        policy.update({
+            "reflex_trigger": None,
+            "reflex_tau_s": 0.0,
+            "reflex_venue_cancel_delay_s": 0.0,
+        })
+        return policy
     maker_fee = float(config["maker_fee_bps"])
     policy.update({
         "maker_fee_bps": maker_fee,
@@ -138,16 +150,11 @@ def candidate_policy(config: dict, plan: dict, rule: dict) -> dict[str, Any]:
         "reflex_tau_s": config["tau_s"] or 0.0,
         "reflex_venue_cancel_delay_s": config["venue_cancel_delay_s"],
     })
-    if config["floor"] == "v1":
-        policy["min_edge_bps"] = plan["v1_min_edge_bps"]
-        policy["fixed_half_spread_bps"] = config["half_spread_bps"]
-    else:
-        floor = fast_floor_bps(
-            plan["sigma_bps_sqrt_s"], config["tau_s"],
-            config["venue_cancel_delay_s"], plan["receipt_lag_p95_s"], maker_fee,
-        )
-        policy["min_edge_bps"] = floor - maker_fee
-        policy["fixed_half_spread_bps"] = config["half_spread_bps"]
+    floor = fast_floor_bps(
+        plan["sigma_bps_sqrt_s"], config["tau_s"],
+        config["venue_cancel_delay_s"], plan["receipt_lag_p95_s"], maker_fee,
+    )
+    policy["min_edge_bps"] = floor - maker_fee
     return policy
 
 
@@ -203,6 +210,8 @@ async def run_market_day(job: dict[str, Any]) -> dict[str, int]:
         reflex_kwargs = {key: policy.pop(key) for key in (
             "reflex_trigger", "reflex_tau_s", "reflex_venue_cancel_delay_s"
         )}
+        policy["risk"] = risk_config(parity=job.get("parity", False))
+        policy.update({k: v for k, v in parameters.items() if k not in {"gamma", "kappa"}})
         metrics = await replay_candidate(
             data,
             coin=market,
@@ -220,16 +229,113 @@ async def run_market_day(job: dict[str, Any]) -> dict[str, int]:
             flatten_at_end=True,
             **reflex_kwargs,
         )
+        effective = (
+            spec["effective_half_spread_bps"] if spec is not None else
+            max(config["half_spread_bps"], policy["min_edge_bps"] + config["maker_fee_bps"])
+        )
         _atomic_json(target, {
             "market": market, "day": day, "config": config,
             "candidate_id": spec["id"] if spec else config["name"],
-            "effective_half_spread_bps": max(
-                config["half_spread_bps"],
-                plan["floor_bps"] if config["floor"] == "v1" else
-                policy["min_edge_bps"] + config["maker_fee_bps"],
-            ),
+            "effective_half_spread_bps": effective,
             "status": "ok", "metrics": metrics,
             "input_paths": [str(path) for path in safe_inputs],
         })
         written += 1
     return {"written": written, "skipped": skipped}
+
+
+def _market_day_worker(job: dict[str, Any]) -> dict[str, int]:
+    capture = assert_safe_path(job["capture_path"])
+    funding_path = assert_safe_path(job["funding_path"])
+    data = load_lob_capture(capture, job["market"])
+    funding = select_lighter._load_funding(funding_path)
+    job = dict(job, data=data, funding=funding, input_paths=[capture, funding_path])
+    return asyncio.run(run_market_day(job))
+
+
+def _code_hashes() -> dict[str, str]:
+    root = Path(__file__).resolve().parents[1]
+    paths = [Path(__file__).resolve(), root / "src/perp_bot/lob_calibration.py",
+             root / "src/perp_bot/backtest.py"]
+    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in paths}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--v1-dir", type=Path, required=True)
+    parser.add_argument("--rules", type=Path, required=True)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--funding-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--markets", nargs="+")
+    parser.add_argument("--days", nargs="+")
+    parser.add_argument("--configs", nargs="+")
+    parser.add_argument("--workers", type=int, default=5)
+    parser.add_argument("--mem-budget-gb", type=float, default=44.0)
+    parser.add_argument("--parity", action="store_true")
+    args = parser.parse_args(argv)
+    if args.workers < 1 or args.mem_budget_gb <= 0:
+        parser.error("workers and memory budget must be positive")
+
+    v1_dir = assert_safe_path(args.v1_dir)
+    cache = assert_safe_path(args.cache)
+    funding_dir = assert_safe_path(args.funding_dir)
+    rules_path = assert_safe_path(args.rules)
+    selection_path = assert_safe_path(v1_dir / "selection.json")
+    rules = json.loads(rules_path.read_text(encoding="utf-8"))["markets"]
+    selection = json.loads(selection_path.read_text(encoding="utf-8"))["markets"]
+    configs = build_configs()
+    if args.configs:
+        wanted = set(args.configs)
+        configs = [c for c in configs if c["name"] in wanted]
+        missing = wanted - {c["name"] for c in configs}
+        if missing:
+            parser.error(f"unknown config names: {sorted(missing)}")
+    markets = [m.upper() for m in args.markets] if args.markets else sorted(selection)
+    jobs = []
+    for market in markets:
+        if market not in selection or market not in rules:
+            parser.error(f"unknown market: {market}")
+        row = selection[market]
+        days = args.days or row["validation_days"]
+        plan = plan_market(market, v1_dir)
+        for day in days:
+            split_lighter_day._validate_day(day)
+            if day >= split_lighter_day.HOLDOUT_START_DAY:
+                parser.error(f"refusing sealed holdout day {day}")
+            capture = assert_safe_path(cache / day / f"{market}.jsonl.gz")
+            funding = assert_safe_path(funding_dir / day / f"{market}_funding.csv")
+            if not capture.is_file() or not funding.is_file():
+                raise FileNotFoundError(f"missing market-day input for {market} {day}")
+            manifest_path = assert_safe_path(cache / day / "manifest.json")
+            manifest = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {}
+            jobs.append({
+                "market": market, "day": day, "out": str(args.out),
+                "v1_dir": str(v1_dir), "plan": plan, "rule": rules[market],
+                "configs": configs, "parity": args.parity,
+                "capture_path": str(capture), "funding_path": str(funding),
+                "mem_gb": select_lighter.estimate_job_memory_gb(manifest, market),
+            })
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    run_config = {
+        "code_sha256": _code_hashes(),
+        "v1_selection_sha256": hashlib.sha256(selection_path.read_bytes()).hexdigest(),
+        "rules_sha256": hashlib.sha256(rules_path.read_bytes()).hexdigest(),
+        "workers": args.workers, "mem_budget_gb": args.mem_budget_gb,
+        "parity": args.parity,
+    }
+    _atomic_json(args.out / "run_config.json", run_config)
+    completed, dead = select_lighter.run_jobs_with_memory_budget(
+        jobs, _market_day_worker, max_workers=args.workers,
+        mem_budget_gb=args.mem_budget_gb,
+    )
+    if dead:
+        raise RuntimeError(f"{len(dead)} market-day worker(s) failed")
+    print(f"completed={len(completed)} jobs={len(jobs)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
