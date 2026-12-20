@@ -590,8 +590,15 @@ class Backtest:
                                                else event.mid - placed_mid)
                                     fired = adverse / placed_mid * 1e4 >= threshold_bps
                             else:
-                                best = event.bids[0][0] if order["side"] == "bid" else event.asks[0][0]
-                                fired = order.get("queue_ahead", 0.0) <= 0 and order["price"] == best
+                                # Exposed at the top: no strictly better resting level on our side.
+                                levels = event.bids if order["side"] == "bid" else event.asks
+                                tol = max(abs(order["price"]) * 1e-12, 1e-12)
+                                if not levels:
+                                    fired = True
+                                elif order["side"] == "bid":
+                                    fired = levels[0][0] <= order["price"] + tol
+                                else:
+                                    fired = levels[0][0] >= order["price"] - tol
                             if fired:
                                 order["cancel_at"] = event.ts + self._reflex_tau_s + self._reflex_venue_cancel_delay_s
                                 self._cancel_timestamps.append(event.ts)
