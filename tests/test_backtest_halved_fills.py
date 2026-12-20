@@ -56,6 +56,22 @@ def test_reflex_cancel_uses_book_event_and_is_opt_in():
     assert bt._resting_orders[0]["cancel_at"] == pytest.approx(1.02)
 
 
+def test_reflex_touch_fires_when_nothing_better_rests_and_survives_empty_side():
+    cfg = PerpPairConfig(
+        coin="BTC", caps=Caps(max_position=10.0, critical_position=20.0),
+        place_latency_s=0.0, cancel_latency_s=0.0,
+    )
+    bt = Backtest(cfg, reflex_trigger="touch", reflex_tau_s=0.02, reflex_venue_cancel_delay_s=0.3)
+    bt._resting_orders = [
+        {"side": "bid", "price": 99.5, "size": 1.0, "queue_ahead": 5.0, "active_at": 0.0, "placed_mid": 100.0},
+        {"side": "ask", "price": 101.0, "size": 1.0, "queue_ahead": 5.0, "active_at": 0.0, "placed_mid": 100.0},
+    ]
+    bt.add_book(BacktestBook(0.0, ((99.8, 1.0),), ((100.2, 1.0),)))  # better levels ahead on both sides
+    bt.add_book(BacktestBook(1.0, ((99.4, 1.0),), ()))  # bids pulled below ours; ask side empty
+    asyncio.run(bt.run(duration_s=1.0, tick_s=1.0))
+    assert [o["cancel_at"] for o in bt._resting_orders] == [pytest.approx(1.32), pytest.approx(1.32)]
+
+
 def test_reflex_is_off_by_default():
     cfg = PerpPairConfig(coin="BTC", caps=Caps(max_position=10.0, critical_position=20.0))
     bt = Backtest(cfg)
