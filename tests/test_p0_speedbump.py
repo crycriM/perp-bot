@@ -33,6 +33,7 @@ def test_build_configs_encodes_fees_and_latency_components():
             assert c["half_spread_bps"] == 4
         elif c["name"] == "C2":
             assert (c["tier"], c["tau_s"], c["trigger"]) == ("premium", 0.02, None)
+            assert c["half_spread_bps"] == 2
         else:
             assert c["maker_fee_bps"] == (0.4 if c["tier"] == "premium" else 0.0)
             assert c["taker_fee_bps"] == (2.8 if c["tier"] == "premium" else 0.0)
