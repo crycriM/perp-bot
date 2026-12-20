@@ -130,6 +130,9 @@ async def replay_candidate(
     drop_every_second_fill: bool = False,
     max_creates_per_min: int | None = None,
     max_cancels_per_min: int | None = None,
+    reflex_trigger: str | None = None,
+    reflex_tau_s: float = 0.0,
+    reflex_venue_cancel_delay_s: float = 0.0,
 ) -> dict:
     if not data.books:
         raise ValueError(f"no L2 books available for {coin}")
@@ -152,6 +155,9 @@ async def replay_candidate(
         drop_every_second_fill=drop_every_second_fill,
         max_creates_per_min=max_creates_per_min,
         max_cancels_per_min=max_cancels_per_min,
+        reflex_trigger=reflex_trigger,
+        reflex_tau_s=reflex_tau_s,
+        reflex_venue_cancel_delay_s=reflex_venue_cancel_delay_s,
     )
     backtest.set_strategy(Strategy(config))
     for book in data.books:
