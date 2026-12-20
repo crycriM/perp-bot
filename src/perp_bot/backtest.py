@@ -290,6 +290,9 @@ class Backtest:
         drop_every_second_fill: bool = False,
         max_creates_per_min: int | None = None,
         max_cancels_per_min: int | None = None,
+        reflex_trigger: str | None = None,
+        reflex_tau_s: float = 0.0,
+        reflex_venue_cancel_delay_s: float = 0.0,
     ):
         if decision_interval_s is not None and decision_interval_s <= 0:
             raise ValueError("decision_interval_s must be positive")
@@ -299,6 +302,10 @@ class Backtest:
             raise ValueError("max_creates_per_min must be positive")
         if max_cancels_per_min is not None and max_cancels_per_min <= 0:
             raise ValueError("max_cancels_per_min must be positive")
+        if reflex_trigger not in (None, "mid_k1", "mid_k2", "touch"):
+            raise ValueError("reflex_trigger must be None, mid_k1, mid_k2, or touch")
+        if reflex_tau_s < 0 or reflex_venue_cancel_delay_s < 0:
+            raise ValueError("reflex delays must be non-negative")
         self.config = config
         self.start_equity = start_equity
         self._decision_interval_s = decision_interval_s
@@ -307,6 +314,9 @@ class Backtest:
         self._drop_every_second_fill = bool(drop_every_second_fill)
         self._max_creates_per_min = max_creates_per_min
         self._max_cancels_per_min = max_cancels_per_min
+        self._reflex_trigger = reflex_trigger
+        self._reflex_tau_s = reflex_tau_s
+        self._reflex_venue_cancel_delay_s = reflex_venue_cancel_delay_s
         self._eligible_maker_fill_count = 0
         self._trades: list[Backtrade] = []
         self._funding_events: list = []
@@ -567,6 +577,24 @@ class Backtest:
                 drained = True
                 if kind == 0:
                     self._current_book = event
+                    if self._reflex_trigger is not None:
+                        for order in self._resting_orders:
+                            if order.get("cancel_at") is not None:
+                                continue
+                            fired = False
+                            if self._reflex_trigger.startswith("mid_k"):
+                                placed_mid = order.get("placed_mid")
+                                if placed_mid and placed_mid > 0:
+                                    threshold_bps = float(self._reflex_trigger[-1])
+                                    adverse = (placed_mid - event.mid if order["side"] == "bid"
+                                               else event.mid - placed_mid)
+                                    fired = adverse / placed_mid * 1e4 >= threshold_bps
+                            else:
+                                best = event.bids[0][0] if order["side"] == "bid" else event.asks[0][0]
+                                fired = order.get("queue_ahead", 0.0) <= 0 and order["price"] == best
+                            if fired:
+                                order["cancel_at"] = event.ts + self._reflex_tau_s + self._reflex_venue_cancel_delay_s
+                                self._cancel_timestamps.append(event.ts)
                 elif kind == 1:
                     current_mid = event.mid
                     self._mid_history.append((event.ts, current_mid))
@@ -656,6 +684,7 @@ class Backtest:
                                         "size": planned.size,
                                         "queue_ahead": self._visible_queue(planned.side, planned.price),
                                         "active_at": t + self.config.place_latency_s,
+                                        "placed_mid": mid,
                                         "reduce_only": planned.reduce_only,
                                     }
                                 )
