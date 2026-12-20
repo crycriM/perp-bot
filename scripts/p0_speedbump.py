@@ -176,7 +176,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2, allow_nan=False)
+            json.dump(select_lighter._finite(payload), stream, indent=2, allow_nan=False)
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -327,9 +327,15 @@ def main(argv: list[str] | None = None) -> int:
         "parity": args.parity,
     }
     _atomic_json(args.out / "run_config.json", run_config)
+    def _log(event: dict[str, Any]) -> None:
+        job = event["job"]
+        status = "done" if event["ok"] else "FAILED"
+        detail = event.get("result") if event["ok"] else event.get("error")
+        print(f"{status} {job['market']} {job['day']} {event['elapsed_s']:.0f}s {detail}", flush=True)
+
     completed, dead = select_lighter.run_jobs_with_memory_budget(
         jobs, _market_day_worker, max_workers=args.workers,
-        mem_budget_gb=args.mem_budget_gb,
+        mem_budget_gb=args.mem_budget_gb, on_finish=_log,
     )
     if dead:
         raise RuntimeError(f"{len(dead)} market-day worker(s) failed")
