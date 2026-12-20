@@ -25,7 +25,7 @@ def test_report_pools_gates_curves_and_marks_partial_run(tmp_path):
     assert "PARTIAL" in report
     assert "missing" in report.lower()
     assert "ETH" in report and "C1" in report
-    assert "Stage B" in report and "PASS" in report
+    assert "Stage B" in report and "**KILL**" in report  # 1 of 6 days: missing days fail every config
     assert "tau" in report.lower()
 
 
