@@ -158,3 +158,33 @@ async def test_run_market_day_writes_atomically_resumes_and_checks_inputs(tmp_pa
         "effective_half_spread_bps"] == 3.2
     await p0.run_market_day(job)
     assert len(calls) == 2
+
+
+def test_atomic_json_maps_non_finite_metrics_to_null(tmp_path):
+    target = tmp_path / "a.json"
+    p0._atomic_json(target, {"metrics": {"markout_ratio": float("inf"), "x": float("nan"), "ok": 1.0}})
+    assert json.loads(target.read_text())["metrics"] == {"markout_ratio": None, "x": None, "ok": 1.0}
+
+
+def test_cli_logs_failed_market_day_jobs(tmp_path, monkeypatch, capsys):
+    v1_dir = tmp_path / "v1"
+    _fake_v1(v1_dir)
+    rules_path = tmp_path / "rules.json"
+    _write(rules_path, {"markets": {"ETH": {"price_tick": 0.01}}})
+    cache = tmp_path / "cache"
+    (cache / "2026-11-28").mkdir(parents=True)
+    (cache / "2026-11-28" / "ETH.jsonl.gz").touch()
+    (cache / "2026-11-28" / "ETH_funding.csv").touch()
+
+    def fake_jobs(jobs, worker_fn, **kwargs):
+        event = {"job": jobs[0], "ok": False, "exitcode": 1, "elapsed_s": 1.0, "error": "ValueError: boom"}
+        kwargs["on_finish"](event)
+        return [], [event]
+
+    monkeypatch.setattr(p0.select_lighter, "run_jobs_with_memory_budget", fake_jobs)
+    with pytest.raises(RuntimeError):
+        p0.main(["--v1-dir", str(v1_dir), "--rules", str(rules_path), "--cache", str(cache),
+                 "--funding-dir", str(cache), "--out", str(tmp_path / "out"),
+                 "--markets", "ETH", "--days", "2026-11-28", "--configs", "C1"])
+    out = capsys.readouterr().out
+    assert "FAILED ETH 2026-11-28" in out and "ValueError: boom" in out
