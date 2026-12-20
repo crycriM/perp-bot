@@ -40,6 +40,28 @@ def test_metrics_includes_gross_notional_and_default_unchanged():
     assert m["gross_notional"] == pytest.approx(bt.pnl_explain().gross_traded_notional)
 
 
+def test_reflex_cancel_uses_book_event_and_is_opt_in():
+    cfg = PerpPairConfig(
+        coin="BTC", caps=Caps(max_position=10.0, critical_position=20.0),
+        place_latency_s=0.0, cancel_latency_s=0.0,
+    )
+    bt = Backtest(cfg, reflex_trigger="mid_k1", reflex_tau_s=0.02)
+    bt._resting_orders = [{
+        "side": "bid", "price": 99.0, "size": 1.0, "queue_ahead": 0.0,
+        "active_at": 0.0, "placed_mid": 100.0,
+    }]
+    bt.add_book(BacktestBook(0.0, ((99.5, 1.0),), ((100.5, 1.0),)))
+    bt.add_book(BacktestBook(1.0, ((99.4, 1.0),), ((100.4, 1.0),)))
+    asyncio.run(bt.run(duration_s=1.0, tick_s=1.0))
+    assert bt._resting_orders[0]["cancel_at"] == pytest.approx(1.02)
+
+
+def test_reflex_is_off_by_default():
+    cfg = PerpPairConfig(coin="BTC", caps=Caps(max_position=10.0, critical_position=20.0))
+    bt = Backtest(cfg)
+    assert bt._reflex_trigger is None
+
+
 def test_drop_every_second_fill_drops_even_fills_and_keeps_order_resting():
     cfg = PerpPairConfig(
         coin="BTC",
