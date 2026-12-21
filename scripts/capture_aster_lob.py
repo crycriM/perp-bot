@@ -23,6 +23,8 @@ CLOCK_SAMPLE_INTERVAL_S = 60.0
 FLUSH_INTERVAL_S = 5.0
 ROTATE_AFTER_S = 23 * 3600.0
 MAX_BACKOFF_S = 20.0
+STALL_S = 30.0  # markPrice@1s per symbol: 30 s of silence means a dead stream
+HEARTBEAT_S = 30.0
 DEFAULT_SYMBOLS = (
     "XAUUSDT", "XAGUSDT", "CRCLUSDT", "COINUSDT", "QQQUSDT", "NVDAUSDT", "TSLAUSDT",
     "XAUUSD1", "XAGUSD1", "CRCLUSD1", "QQQUSD1", "NVDAUSD1",
@@ -172,11 +174,12 @@ async def _run(session, symbols, duration, output_dir, planned_end_ts, max_disk_
                 reason = "context_exit"
                 opened = False
                 try:
-                    async with session.ws_connect(url, autoclose=True) as ws:
+                    async with session.ws_connect(url, autoclose=True, heartbeat=HEARTBEAT_S) as ws:
                         connections += 1
                         opened = True
                         backoff = 1.0
                         rotate_at = loop.time() + ROTATE_AFTER_S
+                        last_msg = loop.time()
                         log_conn("connect")
                         while True:
                             now = loop.time()
@@ -185,6 +188,9 @@ async def _run(session, symbols, duration, output_dir, planned_end_ts, max_disk_
                                 break
                             if now >= rotate_at:
                                 reason = "rotate"
+                                break
+                            if now - last_msg >= STALL_S:
+                                reason = "stall"
                                 break
                             try:
                                 msg = await ws.receive(timeout=min(1.0, deadline - now))
@@ -203,6 +209,7 @@ async def _run(session, symbols, duration, output_dir, planned_end_ts, max_disk_
                             if msg is None:
                                 continue
                             if msg.type == aiohttp.WSMsgType.TEXT:
+                                last_msg = now
                                 rx_ms, rx_ns = int(time.time() * 1000), time.monotonic_ns()
                                 try:
                                     rec = parse_aster_message(json.loads(msg.data), rx_ms, rx_ns, connections)
