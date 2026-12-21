@@ -82,10 +82,13 @@ class _FakeSession:
         *,
         get_response: _FakeHTTPResponse | Exception | None = None,
         ws_response: _FakeWS | Exception | None = None,
+        ws_routes: dict[str, _FakeWS | Exception] | None = None,
     ) -> None:
         self._get_response = get_response
         self._ws_response = ws_response
+        self._ws_routes = ws_routes
         self.last_url: str | None = None
+        self.ws_urls: list[str] = []
 
     def get(self, url: str, **kwargs: Any) -> _FakeHTTPResponse:
         self.last_url = url
@@ -96,6 +99,14 @@ class _FakeSession:
 
     def ws_connect(self, url: str, **kwargs: Any) -> _FakeWS:
         self.last_url = url
+        self.ws_urls.append(url)
+        if self._ws_routes is not None:
+            for pattern, resp in self._ws_routes.items():
+                if pattern in url:
+                    if isinstance(resp, Exception):
+                        raise resp
+                    return resp
+            raise AssertionError(f"No fake ws_route matched {url!r}")
         if isinstance(self._ws_response, Exception):
             raise self._ws_response
         assert self._ws_response is not None
@@ -278,13 +289,24 @@ def test_parse_binance_agg_trade_side():
         p1_preflight.parse_binance_agg_trade_side({"m": "true"})
 
 
+def test_binance_um_urls_split_public_and_market():
+    assert p1_preflight.BINANCE_UM_PUBLIC_WS_URL == (
+        "wss://fstream.binance.com/public/stream?streams=ethusdt@bookTicker/ethusdt@depth5@100ms"
+    )
+    assert p1_preflight.BINANCE_UM_MARKET_WS_URL == (
+        "wss://fstream.binance.com/market/stream?streams=ethusdt@aggTrade"
+    )
+
+
 def test_check_binance_um_ws_success():
-    ws = _FakeWS([
+    pub_ws = _FakeWS([
         _text_msg({"stream": "ethusdt@bookTicker", "data": {"b": "3000.00", "B": "5.0", "a": "3000.10", "A": "4.0"}}),
         _text_msg({"stream": "ethusdt@depth5@100ms", "data": {"b": [["3000.00", "5.0"]], "a": [["3000.10", "4.0"]]}}),
+    ])
+    mkt_ws = _FakeWS([
         _text_msg({"stream": "ethusdt@aggTrade", "data": {"p": "3000.05", "q": "1.2", "m": True, "T": 1700000000000}}),
     ])
-    session = _FakeSession(ws_response=ws)
+    session = _FakeSession(ws_routes={"/public/stream": pub_ws, "/market/stream": mkt_ws})
     res = asyncio.run(p1_preflight.check_binance_um_ws(session, timeout=2.0))  # type: ignore[arg-type]
     assert res["ok"] is True
     assert res["geo_blocked"] is False
@@ -296,11 +318,21 @@ def test_check_binance_um_ws_success():
     }
     assert res["agg_trade_m_valid"] is True
     assert res["agg_trade_sides"] == {"buy": 0, "sell": 1}
-    assert ws.closed is True
+    assert res["endpoints"]["public"]["ok"] is True
+    assert res["endpoints"]["market"]["ok"] is True
+    assert sorted(session.ws_urls) == sorted([
+        p1_preflight.BINANCE_UM_PUBLIC_WS_URL,
+        p1_preflight.BINANCE_UM_MARKET_WS_URL,
+    ])
+    assert pub_ws.closed is True
+    assert mkt_ws.closed is True
 
 
 def test_check_binance_um_ws_http_451_geo_block():
-    session = _FakeSession(ws_response=_handshake_error(451, "Unavailable For Legal Reasons"))
+    session = _FakeSession(ws_routes={
+        "/public/stream": _handshake_error(451, "Unavailable For Legal Reasons"),
+        "/market/stream": _handshake_error(451, "Unavailable For Legal Reasons"),
+    })
     res = asyncio.run(p1_preflight.check_binance_um_ws(session, timeout=2.0))  # type: ignore[arg-type]
     assert res["ok"] is False
     assert res["geo_blocked"] is True
@@ -308,12 +340,30 @@ def test_check_binance_um_ws_http_451_geo_block():
     assert "451" in (res["error"] or "")
 
 
-def test_check_binance_um_ws_missing_stream_fails():
-    ws = _FakeWS([
+def test_check_binance_um_ws_http_451_on_market_endpoint_only():
+    pub_ws = _FakeWS([
         _text_msg({"stream": "ethusdt@bookTicker", "data": {"b": "3000.00", "a": "3000.10"}}),
         _text_msg({"stream": "ethusdt@depth5@100ms", "data": {"b": [], "a": []}}),
     ])
-    session = _FakeSession(ws_response=ws)
+    session = _FakeSession(ws_routes={
+        "/public/stream": pub_ws,
+        "/market/stream": _handshake_error(451, "Unavailable For Legal Reasons"),
+    })
+    res = asyncio.run(p1_preflight.check_binance_um_ws(session, timeout=2.0))  # type: ignore[arg-type]
+    assert res["ok"] is False
+    assert res["geo_blocked"] is True
+    assert res["http_status"] == 451
+    assert res["endpoints"]["public"]["ok"] is True
+    assert res["endpoints"]["market"]["geo_blocked"] is True
+
+
+def test_check_binance_um_ws_missing_stream_fails():
+    pub_ws = _FakeWS([
+        _text_msg({"stream": "ethusdt@bookTicker", "data": {"b": "3000.00", "a": "3000.10"}}),
+        _text_msg({"stream": "ethusdt@depth5@100ms", "data": {"b": [], "a": []}}),
+    ])
+    mkt_ws = _FakeWS([])
+    session = _FakeSession(ws_routes={"/public/stream": pub_ws, "/market/stream": mkt_ws})
     res = asyncio.run(p1_preflight.check_binance_um_ws(session, timeout=1.0))  # type: ignore[arg-type]
     assert res["ok"] is False
     assert res["missing_streams"] == ["ethusdt@aggTrade"]
@@ -321,12 +371,14 @@ def test_check_binance_um_ws_missing_stream_fails():
 
 
 def test_check_binance_um_ws_invalid_agg_trade_m_fails():
-    ws = _FakeWS([
+    pub_ws = _FakeWS([
         _text_msg({"stream": "ethusdt@bookTicker", "data": {"b": "3000.00", "a": "3000.10"}}),
         _text_msg({"stream": "ethusdt@depth5@100ms", "data": {"b": [], "a": []}}),
+    ])
+    mkt_ws = _FakeWS([
         _text_msg({"stream": "ethusdt@aggTrade", "data": {"p": "3000.05", "q": "1.2"}}),
     ])
-    session = _FakeSession(ws_response=ws)
+    session = _FakeSession(ws_routes={"/public/stream": pub_ws, "/market/stream": mkt_ws})
     res = asyncio.run(p1_preflight.check_binance_um_ws(session, timeout=1.0))  # type: ignore[arg-type]
     assert res["ok"] is False
     assert res["agg_trade_m_valid"] is False
