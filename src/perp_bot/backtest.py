@@ -1,8 +1,10 @@
 import asyncio
 import dataclasses
+import heapq
 import json
 import logging
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
@@ -36,6 +38,14 @@ class Backtrade:
     side: str
     price: float
     size: float
+    venue_ts: float | None = None
+    rx_ts: float | None = None
+
+    def __post_init__(self):
+        if self.venue_ts is None:
+            self.venue_ts = self.ts
+        if self.rx_ts is None:
+            self.rx_ts = self.venue_ts
 
 
 @dataclass(frozen=True)
@@ -46,6 +56,17 @@ class BacktestBook:
     bids: tuple[tuple[float, float], ...]
     asks: tuple[tuple[float, float], ...]
     exchange_ts: float | None = None  # ts is local availability when captured
+    venue_ts: float | None = None
+    rx_ts: float | None = None
+
+    def __post_init__(self):
+        if self.venue_ts is None:
+            vts = self.exchange_ts if self.exchange_ts is not None else self.ts
+            object.__setattr__(self, "venue_ts", vts)
+        elif self.exchange_ts is None:
+            object.__setattr__(self, "exchange_ts", self.venue_ts)
+        if self.rx_ts is None:
+            object.__setattr__(self, "rx_ts", self.ts)
 
     @property
     def mid(self) -> float:
@@ -293,6 +314,8 @@ class Backtest:
         reflex_trigger: str | None = None,
         reflex_tau_s: float = 0.0,
         reflex_venue_cancel_delay_s: float = 0.0,
+        clock_uncertainty_s: float = 0.0,
+        strict_trade_through: bool = False,
     ):
         if decision_interval_s is not None and decision_interval_s <= 0:
             raise ValueError("decision_interval_s must be positive")
@@ -306,6 +329,8 @@ class Backtest:
             raise ValueError("reflex_trigger must be None, mid_k1, mid_k2, or touch")
         if reflex_tau_s < 0 or reflex_venue_cancel_delay_s < 0:
             raise ValueError("reflex delays must be non-negative")
+        if clock_uncertainty_s < 0:
+            raise ValueError("clock_uncertainty_s must be non-negative")
         self.config = config
         self.start_equity = start_equity
         self._decision_interval_s = decision_interval_s
@@ -317,7 +342,12 @@ class Backtest:
         self._reflex_trigger = reflex_trigger
         self._reflex_tau_s = reflex_tau_s
         self._reflex_venue_cancel_delay_s = reflex_venue_cancel_delay_s
+        self._clock_uncertainty_s = float(clock_uncertainty_s)
+        self._strict_trade_through = bool(strict_trade_through)
         self._eligible_maker_fill_count = 0
+        self._ambiguous_cancel_races = 0
+        self._proposed_quotes_total = 0
+        self._proposed_quotes_within_depth = 0
         self._trades: list[Backtrade] = []
         self._funding_events: list = []
         self._snapshots: list[MarketSnapshot] = []
@@ -330,6 +360,8 @@ class Backtest:
         self._inventory = PerpInventory(position=0.0, _caps=config.caps)
         self._mid_history: list[tuple] = []
         self._resting_orders: list[dict] = []
+        self._venue_pending_cancels: list[dict] = []
+        self._pending_position_delta = 0.0
         self._create_timestamps: list[float] = []
         self._cancel_timestamps: list[float] = []
         self._strategy = None
@@ -350,7 +382,10 @@ class Backtest:
     def add_book(self, book: BacktestBook):
         self._books.append(book)
         self.add_snapshot(MarketSnapshot(
-            venue="hyperliquid", coin=self.config.coin, ts=book.ts, mid=book.mid,
+            venue="hyperliquid",
+            coin=self.config.coin,
+            ts=book.rx_ts if book.rx_ts is not None else book.ts,
+            mid=book.mid,
         ))
 
     def ingest_book(self, book: BacktestBook) -> None:
@@ -441,7 +476,15 @@ class Backtest:
         if self._current_book is None:
             return None
         levels = self._current_book.bids if side == "bid" else self._current_book.asks
+        if not levels:
+            return None
         tolerance = max(abs(price) * 1e-12, 1e-12)
+        if side == "bid":
+            if price < levels[-1][0] - tolerance:
+                return None
+        else:
+            if price > levels[-1][0] + tolerance:
+                return None
         return sum(size for level_price, size in levels
                    if abs(level_price - price) <= tolerance)
 
@@ -449,16 +492,40 @@ class Backtest:
         """A resting order fills when a trade prints through its price."""
         trade = dataclasses.replace(trade)  # never consume the input capture
         filled: list[BacktestFill] = []
-        remaining = []
-        for order in self._resting_orders:
-            if ts >= order.get("cancel_at", float("inf")):
-                continue
-            if ts < order.get("active_at", -float("inf")):
-                remaining.append(order)
-                continue
+        remaining_resting = []
+        remaining_pending = []
+        u = self._clock_uncertainty_s
+        earliest_match = ts - u
+        latest_match = ts + u
+        filled_delta = 0.0
+
+        def _process(order: dict, target: list[dict]) -> None:
+            nonlocal filled_delta
+            cancel_at = order.get("cancel_at", float("inf"))
+            if cancel_at is None:
+                cancel_at = float("inf")
+            has_cancel = cancel_at != float("inf")
+            if has_cancel:
+                latest_removal = cancel_at + u
+                earliest_removal = cancel_at - u
+                slack_eps = max(abs(ts), abs(cancel_at), 1.0) * 1e-14
+                slack = earliest_match - latest_removal
+                if slack > slack_eps:
+                    return
+                is_ambiguous = latest_match >= earliest_removal - slack_eps
+            else:
+                is_ambiguous = False
+
+            active_at = order.get("active_at", -float("inf"))
+            if active_at is None:
+                active_at = -float("inf")
+            earliest_active = active_at - u if active_at != -float("inf") else -float("inf")
+            if ts < earliest_active:
+                target.append(order)
+                return
             if trade.size <= 0:
-                remaining.append(order)
-                continue
+                target.append(order)
+                return
             is_ask_hit = trade.side == "buy" and order["side"] == "ask"
             is_bid_hit = trade.side == "sell" and order["side"] == "bid"
             tolerance = max(abs(order["price"]) * 1e-12, 1e-12)
@@ -477,51 +544,64 @@ class Backtest:
                 fill_size = order["size"]
             elif at_price:
                 queue_ahead = order.get("queue_ahead")
-                if queue_ahead is not None and queue_ahead > 0:
+                if self._strict_trade_through or queue_ahead is None:
+                    target.append(order)
+                    return
+                if queue_ahead > 0:
                     consumed = min(queue_ahead, trade.size)
                     order["queue_ahead"] -= consumed
                     trade.size -= consumed
                 if trade.size <= 0:
-                    remaining.append(order)
-                    continue
+                    target.append(order)
+                    return
                 fill_size = min(trade.size, order["size"])
             else:
-                remaining.append(order)
-                continue
+                target.append(order)
+                return
 
             if order.get("reduce_only"):
-                closeable = max(0, self._pnl.position if is_ask_hit else -self._pnl.position)
+                venue_pos = self._pnl.position + self._pending_position_delta + filled_delta
+                closeable = max(0, venue_pos if is_ask_hit else -venue_pos)
                 fill_size = min(fill_size, closeable)
                 if fill_size <= 0:
-                    continue
+                    return
 
             if fill_size <= 0:
-                remaining.append(order)
-                continue
+                target.append(order)
+                return
 
             self._eligible_maker_fill_count += 1
             if self._drop_every_second_fill and self._eligible_maker_fill_count % 2 == 0:
                 trade.size -= fill_size
-                remaining.append(order)
-                continue
+                target.append(order)
+                return
+
+            if is_ambiguous:
+                self._ambiguous_cancel_races += 1
 
             if is_ask_hit:
                 filled.append(BacktestFill(side="ask", price=order["price"], size=fill_size))
                 order["size"] -= fill_size
                 trade.size -= fill_size
-                if order["size"] <= 0:
-                    continue
-                remaining.append(order)
+                filled_delta -= fill_size
+                if order["size"] > 0:
+                    target.append(order)
             elif is_bid_hit:
                 filled.append(BacktestFill(side="bid", price=order["price"], size=fill_size))
                 order["size"] -= fill_size
                 trade.size -= fill_size
-                if order["size"] <= 0:
-                    continue
-                remaining.append(order)
+                filled_delta += fill_size
+                if order["size"] > 0:
+                    target.append(order)
             else:
-                remaining.append(order)
-        self._resting_orders = remaining
+                target.append(order)
+
+        for order in self._resting_orders:
+            _process(order, remaining_resting)
+        for order in self._venue_pending_cancels:
+            _process(order, remaining_pending)
+        self._resting_orders = remaining_resting
+        self._venue_pending_cancels = remaining_pending
         return filled
 
     async def run(self, duration_s: float = 3600.0, tick_s: float = 1.0):
@@ -529,16 +609,29 @@ class Backtest:
         gamma = self.config.gamma
         kappa = self.config.kappa
 
-        # One chronological stream: a later snapshot in the same control
-        # interval must not become a fill's reference mid (look-ahead).
+        sorted_books = sorted(
+            self._books,
+            key=lambda b: b.venue_ts if b.venue_ts is not None else b.ts,
+        )
+        book_venue_times = [b.venue_ts if b.venue_ts is not None else b.ts for b in sorted_books]
+        book_venue_mids = [b.mid for b in sorted_books]
+
+        def _venue_mid_at(venue_ts: float, fallback_mid: float) -> float:
+            idx = bisect_right(book_venue_times, venue_ts)
+            return book_venue_mids[idx - 1] if idx > 0 else fallback_mid
+
+        # Separate local visibility timeline (books/snapshots at rx_ts) from
+        # target venue match timeline (trades at venue_ts).
         events = sorted(
-            [(b.ts, 0, b) for b in self._books]
+            [(b.rx_ts if b.rx_ts is not None else b.ts, 0, b) for b in self._books]
             + [(s.ts, 1, s) for s in self._snapshots]
-            + [(r.ts, 2, r) for r in self._trades]
+            + [(r.venue_ts if r.venue_ts is not None else r.ts, 2, r) for r in self._trades]
             + [(r["ts"], 3, r) for r in self._funding_events],
             key=lambda item: (item[0], item[1]),
         )
         event_index = 0
+        pending_fills: list[tuple[float, int, Fill, BacktestFill]] = []
+        pending_seq = 0
 
         t0 = self._snapshots[0].ts if self._snapshots else time.time()
         t_end = t0 + duration_s
@@ -548,6 +641,11 @@ class Backtest:
         self._max_drawdown = 0.0
         self._peak_margin_fraction = 0.0
         self._eligible_maker_fill_count = 0
+        self._ambiguous_cancel_races = 0
+        self._proposed_quotes_total = 0
+        self._proposed_quotes_within_depth = 0
+        self._venue_pending_cancels = []
+        self._pending_position_delta = 0.0
         decision_interval_s = self._decision_interval_s or tick_s
         quote_refresh_s = self._quote_refresh_s or decision_interval_s
         last_decision_ts = t0 - decision_interval_s
@@ -567,14 +665,56 @@ class Backtest:
             )
             self._peak_margin_fraction = max(self._peak_margin_fraction, mf)
 
+        def _apply_fill_notification(
+            notify_ts: float,
+            fill_obj: Fill,
+            bt_fill: BacktestFill,
+            current_mid: float,
+            *,
+            deferred: bool,
+        ) -> None:
+            if deferred:
+                signed = fill_obj.size if fill_obj.side == "buy" else -fill_obj.size
+                self._pending_position_delta -= signed
+            self._fills.append(bt_fill)
+            self._pnl.on_fill(fill_obj)
+            markout = getattr(self._strategy, "markout", None)
+            if markout is not None:
+                markout.on_fill(fill_obj.ts, fill_obj.side, fill_obj.price, fill_obj.size)
+            _sample_risk(notify_ts, current_mid)
+
+        def _prune_orders(now: float) -> None:
+            u = self._clock_uncertainty_s
+            still_resting = []
+            for o in self._resting_orders:
+                cancel_at = o.get("cancel_at", float("inf"))
+                if cancel_at is None or now < cancel_at:
+                    still_resting.append(o)
+                elif u > 0 and now <= cancel_at + 2.0 * u:
+                    self._venue_pending_cancels.append(o)
+            self._resting_orders = still_resting
+            if self._venue_pending_cancels:
+                self._venue_pending_cancels = [
+                    o for o in self._venue_pending_cancels
+                    if now <= o.get("cancel_at", float("inf")) + 2.0 * u
+                ]
+
         def _drain_events_until(cutoff: float, current_mid: float) -> tuple[float, bool]:
-            nonlocal event_index
+            nonlocal event_index, pending_seq
             markout = getattr(self._strategy, "markout", None)
             drained = False
-            while event_index < len(events) and events[event_index][0] <= cutoff:
+            while True:
+                next_ev_ts = events[event_index][0] if event_index < len(events) else float("inf")
+                next_fill_ts = pending_fills[0][0] if pending_fills else float("inf")
+                if min(next_ev_ts, next_fill_ts) > cutoff:
+                    break
+                drained = True
+                if next_fill_ts <= next_ev_ts:
+                    notify_ts, _, fill_obj, bt_fill = heapq.heappop(pending_fills)
+                    _apply_fill_notification(notify_ts, fill_obj, bt_fill, current_mid, deferred=True)
+                    continue
                 event_ts, kind, event = events[event_index]
                 event_index += 1
-                drained = True
                 if kind == 0:
                     self._current_book = event
                     if self._reflex_trigger is not None:
@@ -600,8 +740,8 @@ class Backtest:
                                 else:
                                     fired = levels[0][0] >= order["price"] - tol
                             if fired:
-                                order["cancel_at"] = event.ts + self._reflex_tau_s + self._reflex_venue_cancel_delay_s
-                                self._cancel_timestamps.append(event.ts)
+                                order["cancel_at"] = event_ts + self._reflex_tau_s + self._reflex_venue_cancel_delay_s
+                                self._cancel_timestamps.append(event_ts)
                 elif kind == 1:
                     current_mid = event.mid
                     self._mid_history.append((event.ts, current_mid))
@@ -609,15 +749,22 @@ class Backtest:
                         markout.on_mid(event.ts, current_mid)
                     _sample_risk(event.ts, current_mid)
                 elif kind == 2:
+                    trade_rx_ts = event.rx_ts if event.rx_ts is not None else event_ts
+                    fill_mid = _venue_mid_at(event_ts, current_mid)
                     for fill in self._fill_rule(event_ts, event):
-                        self._fills.append(fill)
                         side = "sell" if fill.side == "ask" else "buy"
                         fee = fill.price * fill.size * self.config.maker_fee_bps / 1e4
-                        self._pnl.on_fill(Fill(ts=event_ts, side=side, price=fill.price,
-                                              size=fill.size, fee=fee, mid_at_fill=current_mid, label="maker"))
-                        if markout is not None:
-                            markout.on_fill(event_ts, side, fill.price, fill.size)
-                        _sample_risk(event_ts, current_mid)
+                        fill_obj = Fill(
+                            ts=event_ts, side=side, price=fill.price,
+                            size=fill.size, fee=fee, mid_at_fill=fill_mid, label="maker",
+                        )
+                        if trade_rx_ts > event_ts:
+                            signed = fill.size if side == "buy" else -fill.size
+                            self._pending_position_delta += signed
+                            heapq.heappush(pending_fills, (trade_rx_ts, pending_seq, fill_obj, fill))
+                            pending_seq += 1
+                        else:
+                            _apply_fill_notification(event_ts, fill_obj, fill, current_mid, deferred=False)
                 else:
                     self._pnl.on_funding(event_ts, event.get("rate", 0.0), current_mid)
                     _sample_risk(event_ts, current_mid)
@@ -630,7 +777,7 @@ class Backtest:
             mid = self._mid_history[-1][1] if self._mid_history else mid
             mid, _ = _drain_events_until(t, mid)
             self._inventory.position = self._pnl.position
-            self._resting_orders = [o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))]
+            _prune_orders(t)
 
             self._pnl.mark(t, mid)
             self._equity = self.start_equity + self._pnl.explain(t, mid, include_events=False).total_pnl
@@ -674,22 +821,24 @@ class Backtest:
                         plan = step.plan
                         if plan.cancel_resting:
                             for order in self._resting_orders:
-                                if "cancel_at" not in order:
+                                if order.get("cancel_at") is None:
                                     order["cancel_at"] = t + self.config.cancel_latency_s
                                     self._cancel_timestamps.append(t)
-                            self._resting_orders = [
-                                o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))
-                            ]
+                            _prune_orders(t)
                         if not self._resting_orders and not plan.deferred_by_rate_budget:
                             last_quote_ts = t
                             for planned in plan.desired:
                                 self._create_timestamps.append(t)
+                                queue_ahead = self._visible_queue(planned.side, planned.price)
+                                self._proposed_quotes_total += 1
+                                if queue_ahead is not None:
+                                    self._proposed_quotes_within_depth += 1
                                 self._resting_orders.append(
                                     {
                                         "side": planned.side,
                                         "price": planned.price,
                                         "size": planned.size,
-                                        "queue_ahead": self._visible_queue(planned.side, planned.price),
+                                        "queue_ahead": queue_ahead,
                                         "active_at": t + self.config.place_latency_s,
                                         "placed_mid": mid,
                                         "reduce_only": planned.reduce_only,
@@ -697,10 +846,10 @@ class Backtest:
                                 )
                     elif intent:
                         for order in self._resting_orders:
-                            if "cancel_at" not in order:
+                            if order.get("cancel_at") is None:
                                 order["cancel_at"] = t + self.config.cancel_latency_s
                                 self._cancel_timestamps.append(t)
-                        self._resting_orders = [o for o in self._resting_orders if t < o.get("cancel_at", float("inf"))]
+                        _prune_orders(t)
                         if not self._resting_orders:
                             self._execute_close(t, mid, intent)
 
@@ -715,9 +864,14 @@ class Backtest:
         # Drain any remaining events in the final partial tick through t_end (inclusive)
         # without making another quoting decision.
         mid, drained_tail = _drain_events_until(t_end, mid)
-        if drained_tail:
+        flushed_pending = False
+        while pending_fills:
+            notify_ts, _, fill_obj, bt_fill = heapq.heappop(pending_fills)
+            _apply_fill_notification(notify_ts, fill_obj, bt_fill, mid, deferred=True)
+            flushed_pending = True
+        if drained_tail or flushed_pending:
             self._inventory.position = self._pnl.position
-            self._resting_orders = [o for o in self._resting_orders if t_end < o.get("cancel_at", float("inf"))]
+            _prune_orders(t_end)
             self._pnl.mark(t_end, mid)
             self._equity = self.start_equity + self._pnl.explain(t_end, mid, include_events=False).total_pnl
             self._history.append({
@@ -728,6 +882,7 @@ class Backtest:
         if self._flatten_at_end and self._history:
             # Terminal liquidation cost, not an extra simulated trading period.
             self._resting_orders = []
+            self._venue_pending_cancels = []
             self._execute_close(t, mid, ExecIntent(venue=self.config.exchange,
                                 coin=coin, target_inventory=0.0, urgency="terminal"))
             self._pnl.mark(t, mid)
@@ -806,6 +961,13 @@ class Backtest:
             "markout_ratio": markout_ratio,
             "funding_pnl": breakdown.funding_pnl,
             "fee_pnl": breakdown.fee_pnl,
+            "proposed_quotes_total": self._proposed_quotes_total,
+            "proposed_quotes_within_depth": self._proposed_quotes_within_depth,
+            "depth_coverage_ratio": (
+                self._proposed_quotes_within_depth / self._proposed_quotes_total
+                if self._proposed_quotes_total > 0 else None
+            ),
+            "ambiguous_cancel_races": self._ambiguous_cancel_races,
             "liquidations": None,  # not modelled; never claim zero observed liquidations
             "max_initial_margin_fraction": max(
                 max((abs(h["position"]) * h["mid"] /

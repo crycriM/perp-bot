@@ -99,6 +99,10 @@ def test_golden_replay_metrics_and_fills_unchanged():
         "n_fills": 4,
         "net_edge_bps": -0.49913300763935864,
         "net_pnl": -0.005986701259985239,
+        "proposed_quotes_total": 20,
+        "proposed_quotes_within_depth": 0,
+        "depth_coverage_ratio": 0.0,
+        "ambiguous_cancel_races": 0,
         "spread_capture": 0.03800280000000157,
     }
     actual = bt.metrics()

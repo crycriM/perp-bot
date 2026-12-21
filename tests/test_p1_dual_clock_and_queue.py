@@ -142,26 +142,26 @@ def test_load_lob_capture_preserves_distinct_venue_and_rx_ts_on_books_and_trades
 # --- Part A.3: Dual-clock replay & cancel race uncertainty ---
 
 def test_decision_does_not_see_book_before_its_rx_ts():
-    bt = Backtest(_cfg(), start_equity=1000.0, decision_interval_s=0.1, quote_refresh_s=10.0)
+    bt = Backtest(_cfg(), start_equity=1000.0, decision_interval_s=0.125, quote_refresh_s=10.0)
     seen_mids: list[tuple[float, float]] = []
 
     def strategy(config, inventory, equity, mid_history, ts, mid):
-        seen_mids.append((round(ts, 3), mid))
+        seen_mids.append((ts, mid))
         return None
 
     bt.set_strategy(strategy)
-    # Three early books so len(mid_history) > 2 by t=0.2
+    # Three early books so len(mid_history) > 2 by t=0.25
     bt.add_book(BacktestBook(ts=0.0, venue_ts=0.0, rx_ts=0.0, bids=((99.0, 5.0),), asks=((101.0, 5.0),)))
-    bt.add_book(BacktestBook(ts=0.1, venue_ts=0.1, rx_ts=0.1, bids=((99.0, 5.0),), asks=((101.0, 5.0),)))
-    bt.add_book(BacktestBook(ts=0.2, venue_ts=0.2, rx_ts=0.2, bids=((99.0, 5.0),), asks=((101.0, 5.0),)))
-    # Jump book matched at venue_ts=0.250, only received locally at rx_ts=0.450
-    bt.add_book(BacktestBook(ts=0.45, venue_ts=0.25, rx_ts=0.45, bids=((109.0, 5.0),), asks=((111.0, 5.0),)))
-    asyncio.run(bt.run(duration_s=0.6, tick_s=0.1))
+    bt.add_book(BacktestBook(ts=0.125, venue_ts=0.125, rx_ts=0.125, bids=((99.0, 5.0),), asks=((101.0, 5.0),)))
+    bt.add_book(BacktestBook(ts=0.25, venue_ts=0.25, rx_ts=0.25, bids=((99.0, 5.0),), asks=((101.0, 5.0),)))
+    # Jump book matched at venue_ts=0.300, only received locally at rx_ts=0.550
+    bt.add_book(BacktestBook(ts=0.55, venue_ts=0.30, rx_ts=0.55, bids=((109.0, 5.0),), asks=((111.0, 5.0),)))
+    asyncio.run(bt.run(duration_s=0.75, tick_s=0.125))
 
     by_ts = dict(seen_mids)
-    assert by_ts[0.3] == pytest.approx(100.0)
-    assert by_ts[0.4] == pytest.approx(100.0)
-    assert by_ts[0.5] == pytest.approx(110.0)
+    assert by_ts[0.375] == pytest.approx(100.0)
+    assert by_ts[0.5] == pytest.approx(100.0)
+    assert by_ts[0.625] == pytest.approx(110.0)
 
 
 def test_late_print_cannot_save_resting_order_matched_before_cancel():
@@ -182,7 +182,7 @@ def test_late_print_cannot_save_resting_order_matched_before_cancel():
                 coin="ETH",
                 target_inventory=inventory.position,
                 current_inventory=inventory.position,
-                quote=QuoteSpec(bid_price=99.0, bid_size=1.0),
+                quote=QuoteSpec(bid_price=99.0, ask_price=None, bid_size=1.0, ask_size=0.0),
             )
         # Cancel requested at t=0.250 -> cancel_at=0.300
         return ExecIntent(
@@ -210,11 +210,11 @@ def test_late_print_cannot_save_resting_order_matched_before_cancel():
     assert bt.pnl_explain().fills[0].mid_at_fill == pytest.approx(98.0)
 
     # Local strategy must NOT observe the fill before rx_ts=0.41
-    by_ts = dict(seen_positions)
-    assert by_ts[0.25] == pytest.approx(0.0)
-    assert by_ts[0.35] == pytest.approx(0.0)
-    assert by_ts[0.40] == pytest.approx(0.0)
-    assert by_ts[0.45] == pytest.approx(1.0)
+    pre_rx = [pos for ts, pos in seen_positions if ts < 0.41]
+    post_rx = [pos for ts, pos in seen_positions if ts >= 0.41]
+    assert pre_rx and all(pos == pytest.approx(0.0) for pos in pre_rx)
+    assert any(ts >= 0.35 for ts, _ in seen_positions)
+    assert post_rx and all(pos == pytest.approx(1.0) for pos in post_rx)
 
 
 def test_clock_uncertainty_must_be_non_negative():
@@ -279,7 +279,7 @@ def test_backtest_run_retains_cancelled_order_through_uncertainty_window():
                 coin="ETH",
                 target_inventory=inventory.position,
                 current_inventory=inventory.position,
-                quote=QuoteSpec(bid_price=99.0, bid_size=1.0),
+                quote=QuoteSpec(bid_price=99.0, ask_price=None, bid_size=1.0, ask_size=0.0),
             )
         return ExecIntent(
             venue="hyperliquid",

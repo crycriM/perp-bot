@@ -141,9 +141,9 @@ def test_eligibility_after_queue_and_reduce_only_clamps_consumes_trade_volume():
     # Then ask_b (size 1.0) sees remaining 0.5, is eligible #3 -> BOOKED for 0.5!
     bt._pnl.position = 0.0
     bt._resting_orders = [
-        {"side": "ask", "price": 100.0, "size": 1.0, "reduce_only": True},
-        {"side": "ask", "price": 100.0, "size": 1.0},
-        {"side": "ask", "price": 100.0, "size": 1.0},
+        {"side": "ask", "price": 100.0, "size": 1.0, "queue_ahead": 0.0, "reduce_only": True},
+        {"side": "ask", "price": 100.0, "size": 1.0, "queue_ahead": 0.0},
+        {"side": "ask", "price": 100.0, "size": 1.0, "queue_ahead": 0.0},
     ]
     fills_2 = bt._fill_rule(3.0, Backtrade(ts=3.0, side="buy", price=100.0, size=1.5))
     assert [(f.price, f.size) for f in fills_2] == [(100.0, 0.5)]

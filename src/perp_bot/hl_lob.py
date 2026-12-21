@@ -165,9 +165,17 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
     overlay = BookOverlay()
 
     def add_book(time_ms, received, bids, asks):
-        exchange_ts = float(time_ms) / 1000.0
-        books.append(BacktestBook(ts=max(exchange_ts, float(received) / 1000) if received else exchange_ts,
-                                  bids=bids, asks=asks, exchange_ts=exchange_ts if received else None))
+        venue_ts = float(time_ms) / 1000.0
+        has_rx = received is not None
+        rx_ts = float(received) / 1000.0 if has_rx else venue_ts
+        books.append(BacktestBook(
+            ts=rx_ts,
+            bids=bids,
+            asks=asks,
+            exchange_ts=venue_ts if has_rx else None,
+            venue_ts=venue_ts,
+            rx_ts=rx_ts,
+        ))
 
     with (gzip.open(path, "rt") if path.suffix == ".gz" else path.open()) as stream:
         for line in stream:
@@ -188,6 +196,7 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
                 if merged:
                     add_book(data["time"], record.get("received_at_ms"), *merged)
             elif channel == "trades" and isinstance(data, list):
+                received = record.get("received_at_ms")
                 for row in data:
                     if row.get("coin") != coin or row.get("side") not in {"A", "B"}:
                         continue
@@ -195,21 +204,32 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
                     size = float(row["sz"])
                     if not (math.isfinite(price) and math.isfinite(size)) or price <= 0 or size <= 0:
                         continue
+                    venue_ts = float(row["time"]) / 1000.0
+                    rx_ts = float(received) / 1000.0 if received is not None else venue_ts
                     trade = Backtrade(
-                        ts=float(row["time"]) / 1000.0,
+                        ts=venue_ts,
                         side="buy" if row["side"] == "B" else "sell",
                         price=price,
                         size=size,
+                        venue_ts=venue_ts,
+                        rx_ts=rx_ts,
                     )
                     key = row.get("tid", row.get("trade_id"))  # HL tid / Lighter trade_id
-                    trades_by_id[key if key is not None else (trade.ts, trade.side, trade.price, trade.size)] = trade
+                    dedup_key = key if key is not None else (trade.venue_ts, trade.side, trade.price, trade.size)
+                    prev = trades_by_id.get(dedup_key)
+                    if prev is None or trade.rx_ts < prev.rx_ts:
+                        trades_by_id[dedup_key] = trade
 
-    books.sort(key=lambda book: book.ts)
+    books.sort(key=lambda book: book.rx_ts if book.rx_ts is not None else book.ts)
     if not books:
         return LobReplayData((), (), ())
-    start, end = books[0].ts, books[-1].ts
+    book_venue_times = [b.venue_ts if b.venue_ts is not None else b.ts for b in books]
+    start, end = min(book_venue_times), max(book_venue_times)
     trades = tuple(sorted(
-        (trade for trade in trades_by_id.values() if start <= trade.ts <= end),
-        key=lambda trade: trade.ts,
+        (
+            trade for trade in trades_by_id.values()
+            if start <= (trade.venue_ts if trade.venue_ts is not None else trade.ts) <= end
+        ),
+        key=lambda trade: trade.venue_ts if trade.venue_ts is not None else trade.ts,
     ))
     return _replay_data(coin, books, trades)
