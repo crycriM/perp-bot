@@ -194,3 +194,41 @@ async def test_capture_fails_fast_when_symbol_not_trading(tmp_path):
         pytest.raises(ValueError, match="XAUUSDT"),
     ):
         await cap.capture(["XAUUSDT"], duration=0.1, output_dir=tmp_path / "x")
+
+
+@pytest.mark.asyncio
+async def test_silent_connection_is_reconnected_and_heartbeat_set(tmp_path):
+    """An open but silent socket (markPrice is 1/s, so silence = stall) must be dropped."""
+    syms = ["XAUUSDT"]
+    connect_kwargs = []
+
+    class _Session:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        def ws_connect(self, url, **k):
+            connect_kwargs.append(k)
+            return _FakeWS([])  # never sends anything
+
+    async def fake_info(session):
+        return _info(syms)
+
+    out = tmp_path / "aster_lob_stall"
+    with (
+        patch.object(cap, "STALL_S", 0.15),
+        patch.object(cap, "_disk_usage_pct", return_value=25.0),
+        patch.object(cap, "_fetch_exchange_info", fake_info),
+        patch.object(cap.aiohttp, "ClientSession", _Session),
+    ):
+        s = await cap.capture(syms, duration=1.6, output_dir=out, planned_end_ts=None)
+
+    assert s["reconnects"] >= 1  # stall at 0.15 s, 1 s backoff, second connect
+    assert all(k.get("heartbeat") for k in connect_kwargs)
+    reasons = [json.loads(l).get("reason") for l in (out / "connections.jsonl").read_text().splitlines()]
+    assert "stall" in reasons
