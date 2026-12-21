@@ -67,7 +67,7 @@ def _cfg(
         close_slippage_bps=close_slippage_bps,
         price_tick=price_tick,
         caps=Caps(max_position=max_position, critical_position=critical_position),
-        risk=RiskConfig(max_daily_drawdown=daily_stop_dd),
+        risk=RiskConfig(max_drawdown_pct=daily_stop_dd * 100.0),
     )
 
 
@@ -348,16 +348,16 @@ def test_risk_exits_override_arm_d_pause():
     sigs = [_sig(0.0, bid_score=-10.0, ask_score=-10.0, healthy=False)]
     strat = ArmPolicyStrategy(config=cfg, arm="D", signals=sigs, entry_threshold_bp=5.0)
 
-    # DE_RISK: position above max_position (0.30 > 0.25)
-    inv_derisk = PerpInventory(position=0.30, _caps=cfg.caps)
-    intent_dr = strat(cfg, inv_derisk, 300.0, hist, 10.0, 2000.0)
+    # DE_RISK: position above critical_position (0.60 > 0.50) with plenty of margin
+    inv_derisk = PerpInventory(position=0.60, _caps=cfg.caps)
+    intent_dr = strat(cfg, inv_derisk, 2000.0, hist, 10.0, 2000.0)
     assert strat.last_decision == Decision.DE_RISK
     assert intent_dr is not None and intent_dr.quote is None
     assert intent_dr.target_inventory == pytest.approx(0.0)  # overrides pause hold!
 
-    # EMERGENCY_EXIT: position above critical_position (0.60 > 0.50)
-    inv_emg = PerpInventory(position=0.60, _caps=cfg.caps)
-    intent_em = strat(cfg, inv_emg, 300.0, hist, 11.0, 2000.0)
+    # EMERGENCY_EXIT: drawdown > 1% (1900 vs peak 2000 = 5.0%)
+    inv_emg = PerpInventory(position=0.10, _caps=cfg.caps)
+    intent_em = strat(cfg, inv_emg, 1900.0, hist, 11.0, 2000.0)
     assert strat.last_decision == Decision.EMERGENCY_EXIT
     assert intent_em is not None and intent_em.quote is None
     assert intent_em.target_inventory == pytest.approx(0.0)
@@ -481,13 +481,13 @@ def test_arm_f_withdraws_only_threatened_side_and_keeps_healthy_queue_priority()
         bt.add_book(b)
     bt.set_strategy(strat_f)
     import asyncio
-    # Run through t=105 (ask placed at t=103 should remain with placed_at=103!)
+    # Run through t=105 (ask placed at t=102 when len(mid_history) > 2 should remain with placed_at=102!)
     asyncio.run(bt.run(duration_s=5.0, tick_s=1.0))
     ask_orders = [o for o in bt._resting_orders if o["side"] == "ask"]
     bid_orders = [o for o in bt._resting_orders if o["side"] == "bid"]
     assert len(ask_orders) == 1
     assert len(bid_orders) == 0
-    assert ask_orders[0]["placed_at"] == pytest.approx(103.0)
+    assert ask_orders[0]["placed_at"] == pytest.approx(102.0)
 
 
 # ---------------------------------------------------------------------------
