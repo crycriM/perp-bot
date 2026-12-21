@@ -155,18 +155,22 @@ class TestOkxParsing:
 
 
 class TestBinanceParsing:
-    def test_usdm_stream_url_contains_required_streams(self):
-        url = cel.binance_usdm_stream_url(["ETH", "BTC"])
-        assert url.startswith("wss://fstream.binance.com/stream?streams=")
+    def test_usdm_public_and_market_stream_urls_split_agg_trade(self):
+        public_url = cel.binance_usdm_public_stream_url(["ETH", "BTC"])
+        market_url = cel.binance_usdm_market_stream_url(["ETH", "BTC"])
+        assert public_url.startswith("wss://fstream.binance.com/public/stream?streams=")
+        assert market_url.startswith("wss://fstream.binance.com/market/stream?streams=")
         for stream in (
             "ethusdt@bookTicker",
             "ethusdt@depth5@100ms",
-            "ethusdt@aggTrade",
             "btcusdt@bookTicker",
             "btcusdt@depth5@100ms",
-            "btcusdt@aggTrade",
         ):
-            assert stream in url
+            assert stream in public_url
+            assert stream not in market_url
+        for stream in ("ethusdt@aggTrade", "btcusdt@aggTrade"):
+            assert stream in market_url
+            assert stream not in public_url
 
     def test_usdm_book_ticker_parsing(self):
         raw = {
@@ -402,7 +406,7 @@ async def test_end_to_end_mocked_capture_writes_schema_telemetry_and_summary(tmp
             "data": [{"instId": "ETH-USDT-SWAP", "tradeId": "11", "px": "2000.5", "sz": "1.0", "side": "buy", "ts": "1700000001150"}],
         },
     ]
-    usdm_msgs = [
+    usdm_public_msgs = [
         {
             "stream": "ethusdt@bookTicker",
             "data": {"e": "bookTicker", "u": 10, "E": 1700000001005, "T": 1700000001000, "s": "ETHUSDT", "b": "2000.1", "B": "3", "a": "2000.2", "A": "4"},
@@ -411,6 +415,8 @@ async def test_end_to_end_mocked_capture_writes_schema_telemetry_and_summary(tmp
             "stream": "ethusdt@depth5@100ms",
             "data": {"e": "depthUpdate", "u": 11, "E": 1700000001105, "T": 1700000001100, "s": "ETHUSDT", "b": [["2000.1", "3"]], "a": [["2000.2", "4"]]},
         },
+    ]
+    usdm_market_msgs = [
         {
             "stream": "ethusdt@aggTrade",
             "data": {"e": "aggTrade", "a": 20, "E": 1700000001155, "T": 1700000001150, "s": "ETHUSDT", "p": "2000.1", "q": "0.5", "m": True},
@@ -430,7 +436,8 @@ async def test_end_to_end_mocked_capture_writes_schema_telemetry_and_summary(tmp
     fake_session = _make_fake_session(
         {
             "ws.okx.com": okx_msgs,
-            "fstream.binance.com": usdm_msgs,
+            "fstream.binance.com/public/stream": usdm_public_msgs,
+            "fstream.binance.com/market/stream": usdm_market_msgs,
             "stream.binance.com": spot_msgs,
         },
         rest,
@@ -445,6 +452,7 @@ async def test_end_to_end_mocked_capture_writes_schema_telemetry_and_summary(tmp
     assert summary["stopped_by_disk_breaker"] is False
     assert summary["dropped_records"] == 0
     assert summary["total_records"] == 7
+    assert summary["connections"] == 4
     assert summary["compressed_bytes"] > 0
     assert summary["compressed_bytes_per_day"] > 0
     assert summary["max_queue_depth"] >= 0
@@ -465,7 +473,12 @@ async def test_end_to_end_mocked_capture_writes_schema_telemetry_and_summary(tmp
         assert isinstance(ev["connection_id"], int) and ev["connection_id"] >= 1
 
     conn_events = [json.loads(line) for line in (out_dir / "connections.jsonl").read_text().splitlines()]
-    assert any(e["event"] == "connect" for e in conn_events)
+    connects = [e for e in conn_events if e["event"] == "connect"]
+    assert len(connects) == 4
+    connect_urls = [e.get("url", "") for e in connects]
+    assert any("fstream.binance.com/public/stream" in u for u in connect_urls)
+    assert any("fstream.binance.com/market/stream" in u for u in connect_urls)
+    assert len({e["connection_id"] for e in connects}) == 4
     assert all("monotonic_ns" in e and "received_at_ms" in e for e in conn_events)
 
     clock_rows = [json.loads(line) for line in (out_dir / "clock_bounds.jsonl").read_text().splitlines()]
