@@ -29,13 +29,21 @@ OKX_PUBLIC_WS_URL = "wss://ws.okx.com:8443/ws/v5/public"
 OKX_WS_INST_ID = "ETH-USDT-SWAP"
 OKX_WS_CHANNELS: tuple[str, ...] = ("bbo-tbt", "books5", "trades")
 
-BINANCE_UM_STREAMS: tuple[str, ...] = (
+BINANCE_UM_PUBLIC_STREAMS: tuple[str, ...] = (
     "ethusdt@bookTicker",
     "ethusdt@depth5@100ms",
-    "ethusdt@aggTrade",
 )
-BINANCE_UM_WS_URL = (
-    "wss://fstream.binance.com/stream?streams=" + "/".join(BINANCE_UM_STREAMS)
+BINANCE_UM_MARKET_STREAMS: tuple[str, ...] = ("ethusdt@aggTrade",)
+BINANCE_UM_STREAMS: tuple[str, ...] = (
+    BINANCE_UM_PUBLIC_STREAMS + BINANCE_UM_MARKET_STREAMS
+)
+BINANCE_UM_PUBLIC_WS_URL = (
+    "wss://fstream.binance.com/public/stream?streams="
+    + "/".join(BINANCE_UM_PUBLIC_STREAMS)
+)
+BINANCE_UM_MARKET_WS_URL = (
+    "wss://fstream.binance.com/market/stream?streams="
+    + "/".join(BINANCE_UM_MARKET_STREAMS)
 )
 BINANCE_SPOT_FX_WS_URL = "wss://stream.binance.com:9443/ws/usdcusdt@bookTicker"
 
@@ -234,19 +242,20 @@ def parse_binance_agg_trade_side(data: dict[str, Any]) -> str:
     return "sell" if data["m"] else "buy"
 
 
-async def check_binance_um_ws(
+async def _probe_binance_um_endpoint(
     session: aiohttp.ClientSession,
     *,
-    url: str = BINANCE_UM_WS_URL,
-    streams: tuple[str, ...] = BINANCE_UM_STREAMS,
+    url: str,
+    streams: tuple[str, ...],
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Connect to Binance USDⓈ-M combined stream and verify frames + aggTrade ``m``."""
+    """Connect to a single Binance USDⓈ-M combined stream endpoint."""
     t0 = time.monotonic()
     counts: dict[str, int] = {s: 0 for s in streams}
     agg_trade_sides: dict[str, int] = {"buy": 0, "sell": 0}
     agg_trade_m_valid = False
     agg_trade_m_errors = 0
+    requires_agg = any(s.endswith("@aggTrade") for s in streams)
     result: dict[str, Any] = {
         "ok": False,
         "url": url,
@@ -289,7 +298,9 @@ async def check_binance_um_ws(
                                 agg_trade_m_valid = True
                             except ValueError:
                                 agg_trade_m_errors += 1
-                        if all(v >= 1 for v in counts.values()) and agg_trade_m_valid:
+                        if all(v >= 1 for v in counts.values()) and (
+                            agg_trade_m_valid or not requires_agg
+                        ):
                             break
                 elif msg.type in (
                     aiohttp.WSMsgType.CLOSE,
@@ -314,7 +325,6 @@ async def check_binance_um_ws(
     result["agg_trade_m_errors"] = agg_trade_m_errors
     result["elapsed_s"] = round(time.monotonic() - t0, 3)
 
-    requires_agg = any(s.endswith("@aggTrade") for s in streams)
     result["ok"] = (
         len(missing) == 0
         and result["error"] is None
@@ -326,6 +336,55 @@ async def check_binance_um_ws(
         elif requires_agg and not agg_trade_m_valid:
             result["error"] = "aggTrade frames received without valid boolean 'm' flag"
     return result
+
+
+async def check_binance_um_ws(
+    session: aiohttp.ClientSession,
+    *,
+    public_url: str = BINANCE_UM_PUBLIC_WS_URL,
+    market_url: str = BINANCE_UM_MARKET_WS_URL,
+    public_streams: tuple[str, ...] = BINANCE_UM_PUBLIC_STREAMS,
+    market_streams: tuple[str, ...] = BINANCE_UM_MARKET_STREAMS,
+    timeout: float = DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Connect to Binance USDⓈ-M split public/market streams and verify frames + aggTrade ``m``."""
+    t0 = time.monotonic()
+    public_res, market_res = await asyncio.gather(
+        _probe_binance_um_endpoint(
+            session, url=public_url, streams=public_streams, timeout=timeout
+        ),
+        _probe_binance_um_endpoint(
+            session, url=market_url, streams=market_streams, timeout=timeout
+        ),
+    )
+
+    stream_counts = {**public_res["stream_counts"], **market_res["stream_counts"]}
+    missing_streams = public_res["missing_streams"] + market_res["missing_streams"]
+    statuses = [s for s in (public_res["http_status"], market_res["http_status"]) if s is not None]
+    http_status = 451 if 451 in statuses else (statuses[0] if statuses else None)
+    errors = [
+        f"{label}: {res['error']}"
+        for label, res in (("public", public_res), ("market", market_res))
+        if res["error"]
+    ]
+    return {
+        "ok": bool(public_res["ok"] and market_res["ok"]),
+        "public_url": public_url,
+        "market_url": market_url,
+        "http_status": http_status,
+        "geo_blocked": bool(public_res["geo_blocked"] or market_res["geo_blocked"]),
+        "stream_counts": stream_counts,
+        "missing_streams": missing_streams,
+        "agg_trade_m_valid": market_res["agg_trade_m_valid"],
+        "agg_trade_m_errors": market_res["agg_trade_m_errors"],
+        "agg_trade_sides": market_res["agg_trade_sides"],
+        "elapsed_s": round(time.monotonic() - t0, 3),
+        "endpoints": {
+            "public": public_res,
+            "market": market_res,
+        },
+        "error": "; ".join(errors) if errors else None,
+    }
 
 
 # ---------------------------------------------------------------------------
