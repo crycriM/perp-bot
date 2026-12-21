@@ -557,9 +557,56 @@ class Keeper:
         )
 
 
+def compute_fair_value(
+    mid: float,
+    predicted_total_bp: float,
+    base_half_spread_bps: float,
+) -> float:
+    """Shift mid by predicted_total_bp clipped to +/- 0.5 * base_half_spread_bps."""
+    if isinstance(mid, bool) or not (isinstance(mid, (int, float)) and math.isfinite(mid) and mid > 0):
+        raise ValueError(f"mid must be finite and > 0, got {mid!r}")
+    if (
+        isinstance(predicted_total_bp, bool)
+        or isinstance(base_half_spread_bps, bool)
+        or not (
+            isinstance(predicted_total_bp, (int, float))
+            and isinstance(base_half_spread_bps, (int, float))
+            and math.isfinite(predicted_total_bp)
+            and math.isfinite(base_half_spread_bps)
+        )
+    ):
+        raise ValueError("predicted_total_bp and base_half_spread_bps must be finite")
+    if base_half_spread_bps < 0:
+        raise ValueError(f"base_half_spread_bps must be >= 0, got {base_half_spread_bps!r}")
+    cap_bp = 0.5 * base_half_spread_bps
+    clipped_bp = max(-cap_bp, min(cap_bp, float(predicted_total_bp)))
+    return float(mid) * math.exp(clipped_bp / 1e4)
+
+
+def build_pause_hold_intent(
+    config: PerpPairConfig,
+    pos: float,
+    *,
+    urgency: str = "normal",
+) -> ExecIntent:
+    """Cancel resting quotes and hold existing inventory without flattening."""
+    return ExecIntent(
+        venue=config.exchange,
+        coin=config.coin,
+        account_id=config.account_id,
+        target_inventory=pos,
+        current_inventory=pos,
+        quote=None,
+        urgency=urgency,
+        strategy_hint="passive_aggressive",
+    )
+
+
 def build_intent(
     config: PerpPairConfig, decision: Decision, urgency: str, mid: float,
     pos: float, mid_history: list, max_position: float,
+    *,
+    fair_value: float | None = None,
 ) -> ExecIntent | None:
     """Decision -> ExecIntent. Pure, so the live keeper and the backtest
     actuate through the exact same code."""
@@ -573,25 +620,34 @@ def build_intent(
     nominal_size = config.quote_size or max_position * 0.1
 
     if decision in {Decision.QUOTE, Decision.WIDEN}:
+        if fair_value is not None:
+            if (
+                isinstance(fair_value, bool)
+                or not (isinstance(fair_value, (int, float)) and math.isfinite(fair_value) and fair_value > 0)
+            ):
+                raise ValueError(f"fair_value must be finite and > 0, got {fair_value!r}")
+            center = float(fair_value)
+        else:
+            center = mid
         multiplier = config.widen_factor if decision == Decision.WIDEN else 1.0
         if config.pricing_model == "glft":
             bid_price, ask_price = glft_quote_prices(
-                mid, (pos - q_target) / nominal_size, gamma,
+                center, (pos - q_target) / nominal_size, gamma,
                 config.sigma_bps_sqrt_s, kappa, config.arrival_rate_per_s,
                 spread_multiplier=multiplier,
             )
         elif config.pricing_model == "fixed":
             half = config.fixed_half_spread_bps * multiplier / 1e4
-            bid_price, ask_price = mid * (1 - half), mid * (1 + half)
+            bid_price, ask_price = center * (1 - half), center * (1 + half)
         else:
             bid_price, ask_price = gueant_quote_prices(
-                mid, normalized_inventory, gamma, sigma, kappa,
+                center, normalized_inventory, gamma, sigma, kappa,
                 spread_multiplier=multiplier,
             )
         if config.pricing_model != "legacy":
             floor = max(0.0, config.maker_fee_bps + config.min_edge_bps) / 1e4
-            bid_price = min(bid_price, mid * (1 - floor))
-            ask_price = max(ask_price, mid * (1 + floor))
+            bid_price = min(bid_price, center * (1 - floor))
+            ask_price = max(ask_price, center * (1 + floor))
         # Halved quotes below the venue minimum are dropped by the executor,
         # leaving no quotes at all; keep the floor (never above nominal).
         # GLFT's A and inventory unit were estimated for this nominal lot.

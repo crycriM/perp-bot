@@ -140,15 +140,15 @@ def test_backtest_pause_hold_still_flattens_at_end():
 @pytest.mark.parametrize(
     ("pos", "equity", "expected_decision"),
     [
-        (0.0, 1000.0, Decision.QUOTE),       # normal quoting paused with hold
-        (1.2, 1000.0, Decision.DE_RISK),     # > critical_position -> DE_RISK overrides pause
+        (0.0, 10000.0, Decision.QUOTE),       # normal quoting paused with hold
+        (1.2, 10000.0, Decision.DE_RISK),     # > critical_position -> DE_RISK overrides pause
         (0.2, 50.0, Decision.EMERGENCY_EXIT),  # severe drawdown -> EMERGENCY_EXIT overrides pause
     ],
 )
 def test_strategy_pause_predicate_never_bypasses_risk_exits(pos, equity, expected_decision):
     cfg = _base_config(
         caps=Caps(max_position=0.5, critical_position=1.0),
-        risk=RiskConfig(gate=GateConfig(regime_stop=False), toxic_markout_bps=-100.0, max_drawdown=0.05),
+        risk=RiskConfig(gate=GateConfig(regime_stop=False), toxic_markout_bps=-100.0, max_drawdown_pct=5.0),
     )
     strat = Strategy(cfg, pause_predicate=lambda ts, mid, hist, regime: True)
     if expected_decision == Decision.EMERGENCY_EXIT:
@@ -195,7 +195,7 @@ def test_compute_fair_value_clips_to_half_base_half_spread():
         compute_fair_value(mid, float("nan"), 4.0)
 
 
-@pytest.mark.parametrize("pricing_model", ["fixed", "glft", "gueant"])
+@pytest.mark.parametrize("pricing_model", ["fixed", "glft", "legacy"])
 def test_build_intent_fair_value_anchors_center_and_min_edge_floor(pricing_model):
     cfg = _base_config(
         pricing_model=pricing_model,
@@ -278,10 +278,11 @@ def test_plan_quote_orders_keeps_post_only_buffer_on_raw_bbo_and_records_prices(
     assert plan.executable_ask_price == pytest.approx(2000.80)
 
     # Check fair_value is passed to quote_refresh_reason:
+    # Resting bid at 1999.50 has +2.5 bps edge vs mid=2000.0 and +4.5 bps vs fv=2000.40 (always valid).
     # Resting ask at 2000.50 has +2.5 bps edge vs mid=2000.0 (valid),
     # but only +0.5 bps edge vs fv=2000.40 (< min_edge_bps=2.0 -> invalidated!).
     resting = [
-        {"side": "bid", "price": 1999.70, "size": 0.05, "placed_at": 99.0},
+        {"side": "bid", "price": 1999.50, "size": 0.05, "placed_at": 99.0},
         {"side": "ask", "price": 2000.50, "size": 0.05, "placed_at": 99.0},
     ]
     fv_plan = plan_quote_orders(
@@ -296,6 +297,7 @@ def test_plan_quote_orders_keeps_post_only_buffer_on_raw_bbo_and_records_prices(
         last_quote_ts=99.0,
         quote_refresh_s=5.0,
         fair_value=fv,
+        per_side_cancel=True,
     )
     assert fv_plan.cancel_sides == ("ask",)
     assert fv_plan.cancel_resting is True
@@ -313,6 +315,7 @@ def test_plan_quote_orders_keeps_post_only_buffer_on_raw_bbo_and_records_prices(
         last_quote_ts=99.0,
         quote_refresh_s=5.0,
         fair_value=None,
+        per_side_cancel=True,
     )
     assert mid_plan.cancel_sides == ()
     assert mid_plan.cancel_resting is False
@@ -375,7 +378,7 @@ def test_plan_quote_orders_per_side_withdrawal_and_per_order_age():
     plan_withdraw = plan_quote_orders(
         withdraw_ask, cfg, mid=2000.0, ts=104.0, last_market_ts=104.0,
         best_bid=1999.90, best_ask=2000.10, resting_orders=resting,
-        last_quote_ts=100.0, quote_refresh_s=5.0,
+        last_quote_ts=100.0, quote_refresh_s=5.0, per_side_cancel=True,
     )
     assert plan_withdraw.cancel_sides == ("ask",)
     assert plan_withdraw.cancel_resting is True
@@ -395,7 +398,7 @@ def test_plan_quote_orders_per_side_withdrawal_and_per_order_age():
     plan_age = plan_quote_orders(
         both_intent, cfg, mid=2000.0, ts=105.0, last_market_ts=105.0,
         best_bid=1999.90, best_ask=2000.10, resting_orders=resting,
-        last_quote_ts=103.0, quote_refresh_s=5.0,
+        last_quote_ts=103.0, quote_refresh_s=5.0, per_side_cancel=True,
     )
     assert plan_age.cancel_sides == ("bid",)
     assert plan_age.cancel_resting is True
@@ -407,7 +410,7 @@ def test_plan_quote_orders_per_side_withdrawal_and_per_order_age():
         both_intent, cfg, mid=2000.0, ts=104.0, last_market_ts=104.0,
         best_bid=1999.90, best_ask=2000.10,
         resting_orders=[resting[0]],
-        last_quote_ts=100.0, quote_refresh_s=5.0,
+        last_quote_ts=100.0, quote_refresh_s=5.0, per_side_cancel=True,
     )
     assert plan_place_ask.cancel_sides == ()
     assert plan_place_ask.cancel_resting is False
@@ -424,7 +427,7 @@ def test_plan_quote_orders_per_side_withdrawal_and_per_order_age():
     plan_pending = plan_quote_orders(
         both_intent, cfg, mid=2000.0, ts=104.0, last_market_ts=104.0,
         best_bid=1999.90, best_ask=2000.10, resting_orders=pending_resting,
-        last_quote_ts=100.0, quote_refresh_s=5.0,
+        last_quote_ts=100.0, quote_refresh_s=5.0, per_side_cancel=True,
     )
     assert plan_pending.cancel_sides == ()
     assert plan_pending.cancel_resting is False
@@ -432,9 +435,69 @@ def test_plan_quote_orders_per_side_withdrawal_and_per_order_age():
     assert plan_pending.cancels_needed == 0
 
 
-def test_backtest_per_side_replace_preserves_queue_priority_zero_latency():
-    cfg = _base_config(cancel_latency_s=0.0, place_latency_s=0.0, quote_reprice_bps=2.0)
+def test_plan_quote_orders_and_backtest_default_whole_pair_behavior():
+    cfg = _base_config(
+        price_tick=0.01, quote_reprice_bps=2.0, maker_fee_bps=0.0, min_edge_bps=1.0,
+        cancel_latency_s=1.5, place_latency_s=0.0, quote_post_only_buffer_bps=0.0,
+    )
+    resting = [
+        {"side": "bid", "price": 1999.20, "size": 0.05, "placed_at": 100.0},
+        {"side": "ask", "price": 2000.80, "size": 0.05, "placed_at": 100.0},
+    ]
+    withdraw_ask = ExecIntent(
+        venue="hyperliquid",
+        coin="ETH",
+        target_inventory=0.0,
+        current_inventory=0.0,
+        quote=QuoteSpec(bid_price=1999.20, ask_price=None, bid_size=0.05, ask_size=0.0),
+    )
+    # Default per_side_cancel=False cancels BOTH sides and reports cancel_sides=("bid", "ask").
+    whole_plan = plan_quote_orders(
+        withdraw_ask, cfg, mid=2000.0, ts=104.0, last_market_ts=104.0,
+        best_bid=1999.90, best_ask=2000.10, resting_orders=resting,
+        last_quote_ts=100.0, quote_refresh_s=5.0,
+    )
+    assert whole_plan.cancel_resting is True
+    assert whole_plan.cancel_sides == ("bid", "ask")
+    assert whole_plan.cancels_needed == 2
+
+    # Backtest default per_side_cancel=False cancels both sides when only ask moves.
     bt = Backtest(cfg, start_equity=1000.0, decision_interval_s=1.0, quote_refresh_s=100.0)
+    t0 = 1000.0
+    for i in range(6):
+        bt.add_book(
+            BacktestBook(
+                ts=t0 + i,
+                bids=((1999.0, 3.0), (1998.0, 5.0)),
+                asks=((2001.0, 2.0), (2002.0, 4.0)),
+            )
+        )
+
+    def move_ask_only(config, inventory, equity, mid_history, ts, mid):
+        ask_p = 2002.0 if ts >= t0 + 4.0 else 2001.0
+        return ExecIntent(
+            venue=config.exchange,
+            coin=config.coin,
+            target_inventory=0.0,
+            current_inventory=inventory.position,
+            quote=QuoteSpec(bid_price=1999.0, ask_price=ask_p, bid_size=0.05, ask_size=0.05),
+        )
+
+    bt.set_strategy(move_ask_only)
+    asyncio.run(bt.run(duration_s=5.0, tick_s=1.0))
+    assert len(bt._cancel_timestamps) == 2
+    assert all(o.get("cancel_at") == pytest.approx(t0 + 5.5) for o in bt._resting_orders)
+
+
+def test_backtest_per_side_replace_preserves_queue_priority_zero_latency():
+    cfg = _base_config(
+        cancel_latency_s=0.0, place_latency_s=0.0, quote_reprice_bps=2.0,
+        quote_post_only_buffer_bps=0.0,
+    )
+    bt = Backtest(
+        cfg, start_equity=1000.0, decision_interval_s=1.0, quote_refresh_s=100.0,
+        per_side_cancel=True,
+    )
     t0 = 1000.0
     for i in range(6):
         bt.add_book(
@@ -462,8 +525,8 @@ def test_backtest_per_side_replace_preserves_queue_priority_zero_latency():
 
     bid = next(o for o in bt._resting_orders if o["side"] == "bid")
     ask = next(o for o in bt._resting_orders if o["side"] == "ask")
-    # Bid survived untouched: kept original placed_at AND reduced queue_ahead (3.0 - 2.0 = 1.0)!
-    assert bid["placed_at"] == pytest.approx(t0 + 3.0)
+    # Bid survived untouched: placed on 3rd snapshot (t0+2.0), kept original placed_at AND reduced queue_ahead (3.0 - 2.0 = 1.0)!
+    assert bid["placed_at"] == pytest.approx(t0 + 2.0)
     assert bid["queue_ahead"] == pytest.approx(1.0)
     # Ask was cancelled and immediately replaced at t0+4.0 with fresh queue ahead (4.0 at 2002.0).
     assert ask["price"] == pytest.approx(2002.0)
@@ -474,8 +537,14 @@ def test_backtest_per_side_replace_preserves_queue_priority_zero_latency():
 
 
 def test_backtest_per_side_replace_with_cancel_latency_waits_for_cancel():
-    cfg = _base_config(cancel_latency_s=1.5, place_latency_s=0.0, quote_reprice_bps=2.0)
-    bt = Backtest(cfg, start_equity=1000.0, decision_interval_s=1.0, quote_refresh_s=100.0)
+    cfg = _base_config(
+        cancel_latency_s=1.5, place_latency_s=0.0, quote_reprice_bps=2.0,
+        quote_post_only_buffer_bps=0.0,
+    )
+    bt = Backtest(
+        cfg, start_equity=1000.0, decision_interval_s=1.0, quote_refresh_s=100.0,
+        per_side_cancel=True,
+    )
     t0 = 1000.0
     for i in range(8):
         bt.add_book(
@@ -503,14 +572,17 @@ def test_backtest_per_side_replace_with_cancel_latency_waits_for_cancel():
     # At t0+4.0: ask cancel scheduled at t0+5.5 (still pending), bid completely untouched.
     bid = next(o for o in bt._resting_orders if o["side"] == "bid")
     ask = next(o for o in bt._resting_orders if o["side"] == "ask")
-    assert bid["placed_at"] == pytest.approx(t0 + 3.0)
+    assert bid["placed_at"] == pytest.approx(t0 + 2.0)
     assert bid["queue_ahead"] == pytest.approx(1.0)
     assert bid.get("cancel_at") is None
     assert ask["price"] == pytest.approx(2001.0)
     assert ask["cancel_at"] == pytest.approx(t0 + 5.5)
 
     # Run through t0+8.0: ask finished cancelling at t0+5.5, replaced at t0+6.0; bid STILL untouched.
-    bt2 = Backtest(cfg, start_equity=1000.0, decision_interval_s=1.0, quote_refresh_s=100.0)
+    bt2 = Backtest(
+        cfg, start_equity=1000.0, decision_interval_s=1.0, quote_refresh_s=100.0,
+        per_side_cancel=True,
+    )
     for i in range(8):
         bt2.add_book(
             BacktestBook(
@@ -525,7 +597,7 @@ def test_backtest_per_side_replace_with_cancel_latency_waits_for_cancel():
 
     bid2 = next(o for o in bt2._resting_orders if o["side"] == "bid")
     ask2 = next(o for o in bt2._resting_orders if o["side"] == "ask")
-    assert bid2["placed_at"] == pytest.approx(t0 + 3.0)
+    assert bid2["placed_at"] == pytest.approx(t0 + 2.0)
     assert bid2["queue_ahead"] == pytest.approx(1.0)
     assert ask2["price"] == pytest.approx(2002.0)
     assert ask2["placed_at"] == pytest.approx(t0 + 6.0)
@@ -555,6 +627,7 @@ def test_plan_quote_orders_per_side_rate_limits():
         last_quote_ts=100.0, quote_refresh_s=5.0,
         max_cancels_per_min=2, max_creates_per_min=2,
         cancel_timestamps=[90.0], create_timestamps=[90.0],
+        per_side_cancel=True,
     )
     assert ok.deferred_by_rate_budget is False
     assert ok.cancel_sides == ("ask",)
@@ -568,6 +641,7 @@ def test_plan_quote_orders_per_side_rate_limits():
         last_quote_ts=100.0, quote_refresh_s=5.0,
         max_cancels_per_min=2, max_creates_per_min=10,
         cancel_timestamps=[90.0, 95.0], create_timestamps=[],
+        per_side_cancel=True,
     )
     assert no_cancel.deferred_by_rate_budget is True
     assert no_cancel.cancel_sides == ()
@@ -580,6 +654,7 @@ def test_plan_quote_orders_per_side_rate_limits():
         last_quote_ts=100.0, quote_refresh_s=5.0,
         max_cancels_per_min=10, max_creates_per_min=2,
         cancel_timestamps=[], create_timestamps=[90.0, 95.0],
+        per_side_cancel=True,
     )
     assert no_create.deferred_by_rate_budget is True
     assert no_create.cancel_sides == ()
@@ -600,6 +675,7 @@ def test_plan_quote_orders_per_side_rate_limits():
         last_quote_ts=100.0, quote_refresh_s=5.0,
         max_cancels_per_min=2, max_creates_per_min=2,
         cancel_timestamps=[90.0], create_timestamps=[90.0, 95.0],
+        per_side_cancel=True,
     )
     assert withdraw_ok.deferred_by_rate_budget is False
     assert withdraw_ok.cancel_sides == ("ask",)

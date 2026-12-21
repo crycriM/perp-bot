@@ -16,7 +16,7 @@ from mm_core.regime import evaluate_regime
 from mm_core.risk_policy import Decision, RiskPolicy
 from mm_core.quote_refresh import quote_refresh_reason
 
-from perp_bot.keeper import MID_HISTORY_LEN, _quote_price, build_intent
+from perp_bot.keeper import MID_HISTORY_LEN, _quote_price, build_intent, build_pause_hold_intent
 from perp_bot.margin_health import initial_margin_available
 
 logger = logging.getLogger(__name__)
@@ -94,6 +94,10 @@ class BacktestDecisionRecord:
     regime_sample_count: int | None = None
     regime_sample_interval_s: float | None = None
     regime_history_span_s: float | None = None
+    desired_bid_price: float | None = None
+    desired_ask_price: float | None = None
+    executable_bid_price: float | None = None
+    executable_ask_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +121,11 @@ class QuotePlan:
     deferred_by_rate_budget: bool
     cancels_needed: int
     creates_needed: int
+    cancel_sides: tuple[str, ...] = ()
+    desired_bid_price: float | None = None
+    desired_ask_price: float | None = None
+    executable_bid_price: float | None = None
+    executable_ask_price: float | None = None
 
 
 @dataclass(frozen=True)
@@ -148,26 +157,47 @@ def plan_quote_orders(
     max_cancels_per_min: int | None = None,
     create_timestamps: Sequence[float] = (),
     cancel_timestamps: Sequence[float] = (),
+    fair_value: float | None = None,
+    per_side_cancel: bool = False,
 ) -> QuotePlan:
     """Turn a quote ExecIntent into clamped/snapped/filtered orders and decide refresh.
 
     Applies optional rolling-60s create/cancel caps when configured (default off).
+    When per_side_cancel=True, evaluates resting orders per side so a healthy side
+    keeps queue priority; when False (default), uses legacy whole-pair cancel/replace.
+    Post-only buffer stays anchored to raw best_bid/best_ask; min_edge_bps and
+    reprice_bps use fair_value when supplied.
     """
     uncancelled = [
         o for o in resting_orders
         if o.get("cancel_at") is None and not o.get("cancelling")
     ]
     if intent is None or intent.quote is None:
+        cancel_sides = tuple(
+            side for side in ("bid", "ask")
+            if any(o["side"] == side for o in uncancelled)
+        )
         return QuotePlan(
             desired=(),
             needs_refresh=bool(resting_orders),
-            cancel_resting=bool(uncancelled),
+            cancel_resting=bool(cancel_sides),
             place_orders=(),
             deferred_by_rate_budget=False,
             cancels_needed=len(uncancelled),
             creates_needed=0,
+            cancel_sides=cancel_sides,
         )
 
+    desired_bid_price = (
+        intent.quote.bid_price
+        if intent.quote.bid_price is not None and intent.quote.bid_size > 0
+        else None
+    )
+    desired_ask_price = (
+        intent.quote.ask_price
+        if intent.quote.ask_price is not None and intent.quote.ask_size > 0
+        else None
+    )
     raw = [
         (side, getattr(intent.quote, f"{side}_price"), getattr(intent.quote, f"{side}_size"))
         for side in ("bid", "ask")
@@ -215,33 +245,84 @@ def plan_quote_orders(
         for side, price, size in raw
     )
     desired_by_side = {o.side: (o.price, o.size) for o in desired}
-    needs_refresh = len(resting_orders) != len(desired)
-    for order in resting_orders:
-        wanted = desired_by_side.get(order["side"])
-        needs_refresh |= wanted is None or (
-            wanted is not None
-            and (
+    executable_bid_price = desired_by_side["bid"][0] if "bid" in desired_by_side else None
+    executable_ask_price = desired_by_side["ask"][0] if "ask" in desired_by_side else None
+
+    resting_sides = {o["side"] for o in resting_orders}
+    if per_side_cancel:
+        cancel_sides_set: set[str] = set()
+        for order in resting_orders:
+            side = order["side"]
+            wanted = desired_by_side.get(side)
+            order_age_s = ts - order.get("placed_at", last_quote_ts)
+            invalid = wanted is None or (
                 order["size"] > wanted[1] + 1e-12
                 or quote_refresh_reason(
-                    side="buy" if order["side"] == "bid" else "sell",
+                    side="buy" if side == "bid" else "sell",
                     price=order["price"],
                     desired_price=wanted[0],
                     mid=mid,
-                    age_s=ts - last_quote_ts,
+                    age_s=order_age_s,
                     max_age_s=quote_refresh_s,
                     reprice_bps=config.quote_reprice_bps,
                     min_edge_bps=config.maker_fee_bps + config.min_edge_bps,
+                    fair_value=fair_value,
                 ) is not None
             )
-        )
+            if invalid:
+                cancel_sides_set.add(side)
 
-    cancels_needed = len(uncancelled) if (needs_refresh and resting_orders) else 0
-    creates_needed = len(desired) if (needs_refresh or not resting_orders) else 0
+        cancel_sides = tuple(
+            side for side in ("bid", "ask")
+            if side in cancel_sides_set and any(o["side"] == side for o in uncancelled)
+        )
+        place_orders = tuple(o for o in desired if o.side not in resting_sides)
+        needs_refresh = bool(cancel_sides_set) or bool(place_orders)
+        cancels_needed = sum(1 for o in uncancelled if o["side"] in cancel_sides)
+        creates_needed = sum(
+            1 for o in desired
+            if o.side not in resting_sides or o.side in cancel_sides_set
+        )
+        will_act = bool(cancel_sides) or bool(place_orders)
+    else:
+        needs_refresh = len(resting_orders) != len(desired)
+        for order in resting_orders:
+            wanted = desired_by_side.get(order["side"])
+            needs_refresh |= wanted is None or (
+                wanted is not None
+                and (
+                    order["size"] > wanted[1] + 1e-12
+                    or quote_refresh_reason(
+                        side="buy" if order["side"] == "bid" else "sell",
+                        price=order["price"],
+                        desired_price=wanted[0],
+                        mid=mid,
+                        age_s=ts - last_quote_ts,
+                        max_age_s=quote_refresh_s,
+                        reprice_bps=config.quote_reprice_bps,
+                        min_edge_bps=config.maker_fee_bps + config.min_edge_bps,
+                        fair_value=fair_value,
+                    ) is not None
+                )
+            )
+        cancel_sides = (
+            tuple(
+                side for side in ("bid", "ask")
+                if any(o["side"] == side for o in uncancelled)
+            )
+            if (needs_refresh and uncancelled)
+            else ()
+        )
+        place_orders = desired if not resting_orders else ()
+        cancels_needed = len(uncancelled) if (needs_refresh and resting_orders) else 0
+        creates_needed = len(desired) if (needs_refresh or not resting_orders) else 0
+        will_act = needs_refresh
+
     recent_cancels = sum(1 for t_ev in cancel_timestamps if ts - t_ev < 60.0)
     recent_creates = sum(1 for t_ev in create_timestamps if ts - t_ev < 60.0)
 
     deferred = False
-    if needs_refresh:
+    if will_act:
         if (
             max_cancels_per_min is not None
             and cancels_needed > 0
@@ -264,16 +345,26 @@ def plan_quote_orders(
             deferred_by_rate_budget=True,
             cancels_needed=cancels_needed,
             creates_needed=creates_needed,
+            cancel_sides=(),
+            desired_bid_price=desired_bid_price,
+            desired_ask_price=desired_ask_price,
+            executable_bid_price=executable_bid_price,
+            executable_ask_price=executable_ask_price,
         )
 
     return QuotePlan(
         desired=desired,
         needs_refresh=needs_refresh,
-        cancel_resting=bool(needs_refresh and uncancelled),
-        place_orders=desired if not resting_orders else (),
+        cancel_resting=bool(cancel_sides),
+        place_orders=place_orders,
         deferred_by_rate_budget=False,
         cancels_needed=cancels_needed,
         creates_needed=creates_needed,
+        cancel_sides=cancel_sides,
+        desired_bid_price=desired_bid_price,
+        desired_ask_price=desired_ask_price,
+        executable_bid_price=executable_bid_price,
+        executable_ask_price=executable_ask_price,
     )
 
 
@@ -316,6 +407,7 @@ class Backtest:
         reflex_venue_cancel_delay_s: float = 0.0,
         clock_uncertainty_s: float = 0.0,
         strict_trade_through: bool = False,
+        per_side_cancel: bool = False,
     ):
         if decision_interval_s is not None and decision_interval_s <= 0:
             raise ValueError("decision_interval_s must be positive")
@@ -344,6 +436,7 @@ class Backtest:
         self._reflex_venue_cancel_delay_s = reflex_venue_cancel_delay_s
         self._clock_uncertainty_s = float(clock_uncertainty_s)
         self._strict_trade_through = bool(strict_trade_through)
+        self._per_side_cancel = bool(per_side_cancel)
         self._eligible_maker_fill_count = 0
         self._ambiguous_cancel_races = 0
         self._proposed_quotes_total = 0
@@ -461,6 +554,8 @@ class Backtest:
                 max_cancels_per_min=self._max_cancels_per_min,
                 create_timestamps=self._create_timestamps if create_timestamps is None else create_timestamps,
                 cancel_timestamps=self._cancel_timestamps if cancel_timestamps is None else cancel_timestamps,
+                fair_value=getattr(self._strategy, "last_fair_value", None),
+                per_side_cancel=self._per_side_cancel,
             )
         return DecisionStepResult(
             intent=intent,
@@ -816,34 +911,75 @@ class Backtest:
                         regime_sample_count=regime.sample_count if regime else None,
                         regime_sample_interval_s=regime.sample_interval_s if regime else None,
                         regime_history_span_s=regime.history_span_s if regime else None,
+                        desired_bid_price=step.plan.desired_bid_price if step.plan else None,
+                        desired_ask_price=step.plan.desired_ask_price if step.plan else None,
+                        executable_bid_price=step.plan.executable_bid_price if step.plan else None,
+                        executable_ask_price=step.plan.executable_ask_price if step.plan else None,
                     ))
                     if step.plan is not None:
                         plan = step.plan
-                        if plan.cancel_resting:
-                            for order in self._resting_orders:
-                                if order.get("cancel_at") is None:
-                                    order["cancel_at"] = t + self.config.cancel_latency_s
-                                    self._cancel_timestamps.append(t)
-                            _prune_orders(t)
-                        if not self._resting_orders and not plan.deferred_by_rate_budget:
-                            last_quote_ts = t
-                            for planned in plan.desired:
-                                self._create_timestamps.append(t)
-                                queue_ahead = self._visible_queue(planned.side, planned.price)
-                                self._proposed_quotes_total += 1
-                                if queue_ahead is not None:
-                                    self._proposed_quotes_within_depth += 1
-                                self._resting_orders.append(
-                                    {
-                                        "side": planned.side,
-                                        "price": planned.price,
-                                        "size": planned.size,
-                                        "queue_ahead": queue_ahead,
-                                        "active_at": t + self.config.place_latency_s,
-                                        "placed_mid": mid,
-                                        "reduce_only": planned.reduce_only,
-                                    }
-                                )
+                        if self._per_side_cancel:
+                            cancel_sides = (
+                                set(plan.cancel_sides)
+                                if plan.cancel_sides
+                                else ({"bid", "ask"} if plan.cancel_resting else set())
+                            )
+                            if cancel_sides:
+                                for order in self._resting_orders:
+                                    if order["side"] in cancel_sides and order.get("cancel_at") is None:
+                                        order["cancel_at"] = t + self.config.cancel_latency_s
+                                        self._cancel_timestamps.append(t)
+                                _prune_orders(t)
+                            if not plan.deferred_by_rate_budget:
+                                resting_sides = {o["side"] for o in self._resting_orders}
+                                to_place = [p for p in plan.desired if p.side not in resting_sides]
+                                if to_place:
+                                    last_quote_ts = t
+                                    for planned in to_place:
+                                        self._create_timestamps.append(t)
+                                        queue_ahead = self._visible_queue(planned.side, planned.price)
+                                        self._proposed_quotes_total += 1
+                                        if queue_ahead is not None:
+                                            self._proposed_quotes_within_depth += 1
+                                        self._resting_orders.append(
+                                            {
+                                                "side": planned.side,
+                                                "price": planned.price,
+                                                "size": planned.size,
+                                                "queue_ahead": queue_ahead,
+                                                "placed_at": t,
+                                                "active_at": t + self.config.place_latency_s,
+                                                "placed_mid": mid,
+                                                "reduce_only": planned.reduce_only,
+                                            }
+                                        )
+                        else:
+                            if plan.cancel_resting:
+                                for order in self._resting_orders:
+                                    if order.get("cancel_at") is None:
+                                        order["cancel_at"] = t + self.config.cancel_latency_s
+                                        self._cancel_timestamps.append(t)
+                                _prune_orders(t)
+                            if not self._resting_orders and not plan.deferred_by_rate_budget:
+                                last_quote_ts = t
+                                for planned in plan.desired:
+                                    self._create_timestamps.append(t)
+                                    queue_ahead = self._visible_queue(planned.side, planned.price)
+                                    self._proposed_quotes_total += 1
+                                    if queue_ahead is not None:
+                                        self._proposed_quotes_within_depth += 1
+                                    self._resting_orders.append(
+                                        {
+                                            "side": planned.side,
+                                            "price": planned.price,
+                                            "size": planned.size,
+                                            "queue_ahead": queue_ahead,
+                                            "placed_at": t,
+                                            "active_at": t + self.config.place_latency_s,
+                                            "placed_mid": mid,
+                                            "reduce_only": planned.reduce_only,
+                                        }
+                                    )
                     elif intent:
                         for order in self._resting_orders:
                             if order.get("cancel_at") is None:
@@ -1000,9 +1136,11 @@ class Strategy:
     risk: RiskPolicy | None = None
     markout: MarkoutTracker = field(
         default_factory=lambda: MarkoutTracker(horizons=(10.0, 30.0, 60.0)))
+    pause_predicate: Callable[[float, float, list, object], bool] | None = None
     last_regime: object | None = field(default=None, init=False)
     last_decision: Decision | None = field(default=None, init=False)
     last_urgency: str | None = field(default=None, init=False)
+    last_fair_value: float | None = field(default=None, init=False)
 
     def __post_init__(self):
         if self.risk is None and self.config is not None:
@@ -1024,9 +1162,19 @@ class Strategy:
         )
         self.last_regime = regime
         self.last_decision = decision
+        if (
+            decision in {Decision.QUOTE, Decision.WIDEN}
+            and self.pause_predicate is not None
+            and self.pause_predicate(ts, mid, history, regime)
+        ):
+            self.last_urgency = "normal"
+            return build_pause_hold_intent(config, inventory.position, urgency="normal")
         self.last_urgency = urgency
-        return build_intent(config, decision, urgency, mid, inventory.position,
-                            history, inventory.caps().max_position)
+        return build_intent(
+            config, decision, urgency, mid, inventory.position,
+            history, inventory.caps().max_position,
+            fair_value=self.last_fair_value,
+        )
 
 @dataclass
 class BaselineStrategy:
