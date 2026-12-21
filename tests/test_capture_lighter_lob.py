@@ -390,11 +390,13 @@ def test_sigterm_closes_the_segment_cleanly(tmp_path, monkeypatch):
     import time
 
     import aiohttp
+    import capture_lighter_lob
     from capture_lighter_lob import capture
 
     def refuse(*args, **kwargs):
         raise aiohttp.ClientConnectionError("offline test")
 
+    monkeypatch.setattr(capture_lighter_lob, "_disk_usage_pct", lambda *_: 25.0)
     monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", refuse)
     previous = signal.signal(signal.SIGTERM, lambda *_: None)  # red state must not kill pytest
     out = tmp_path / "seg"

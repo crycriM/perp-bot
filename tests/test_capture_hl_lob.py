@@ -90,7 +90,10 @@ async def test_capture_writes_gzipped_events_and_planned_end_summary(tmp_path):
             return _FakeWS()
 
     out_dir = tmp_path / "hl_lob_test"
-    with patch.object(capture_hl_lob.aiohttp, "ClientSession", _FakeSession):
+    with (
+        patch.object(capture_hl_lob, "_disk_usage_pct", return_value=25.0),
+        patch.object(capture_hl_lob.aiohttp, "ClientSession", _FakeSession),
+    ):
         summary = await capture_hl_lob.capture(
             ["ETH"], duration=0.15, output_dir=out_dir, planned_end_ts=None
         )

@@ -15,6 +15,14 @@ py="$repo_root/.venv/bin/python"
 symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE CRCL COIN XAU QQQ
          ONDO CRV ETHFI ZRO SUI AERO)
 root="${LIGHTER_DAILY_ROOT:-data/lighter_daily}"
+deep_symbols_raw="${LIGHTER_DEEP_SYMBOLS:-BTC ETH SOL}"
+deep_book_depth="${LIGHTER_DEEP_BOOK_DEPTH:-100}"
+max_disk_pct="${LIGHTER_MAX_DISK_PCT:-80}"
+deep_args=()
+if [ -n "${deep_symbols_raw// }" ]; then
+    read -r -a deep_symbols <<< "$deep_symbols_raw"
+    deep_args=(--deep-symbols "${deep_symbols[@]}" --deep-book-depth "$deep_book_depth")
+fi
 mkdir -p "$root"
 stop=0
 trap 'stop=1' TERM INT
@@ -45,7 +53,8 @@ while (( ! stop )); do
     if (( duration < 300 )); then sleep "$duration" & wait $!; continue; fi  # no stub segments
     out="$root/lighter_lob_$(date -u -d "@$now" +%Y%m%dT%H%M%S)"
     "$py" scripts/capture_lighter_lob.py "${symbols[@]}" --duration "$duration" \
-        --planned-end-ts "$planned_end" --output "$out" > "$out.capture.log" 2>&1 &
+        --planned-end-ts "$planned_end" --output "$out" \
+        "${deep_args[@]}" --max-disk-pct "$max_disk_pct" > "$out.capture.log" 2>&1 &
     cap_pid=$!
     capture_rc=0
     # A trapped signal ends `wait` early while the capture is still closing its segment.
