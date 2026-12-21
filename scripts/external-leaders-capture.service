@@ -1,0 +1,20 @@
+# Install on info-gw2:
+#   sudo cp scripts/external-leaders-capture.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now external-leaders-capture
+# Logs: journalctl -u external-leaders-capture; segments: data/external_leaders_daily/
+[Unit]
+Description=External leaders capture (OKX + Binance USDM + Spot USDCUSDT) in UTC-day segments
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/apps/perp-bot
+ExecStart=/home/ubuntu/apps/perp-bot/scripts/run_external_leaders_capture.sh
+Restart=always
+RestartSec=30
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
