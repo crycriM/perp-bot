@@ -1,0 +1,20 @@
+# Install on info-gw2:
+#   sudo cp scripts/aster-capture.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now aster-capture
+# Logs: journalctl -u aster-capture; segments: data/aster_daily/
+[Unit]
+Description=Aster RWA public LOB capture in UTC-day segments
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/apps/perp-bot
+ExecStart=/home/ubuntu/apps/perp-bot/scripts/run_aster_daily_capture.sh
+Restart=always
+RestartSec=30
+MemoryHigh=256M
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
