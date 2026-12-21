@@ -7,8 +7,10 @@ WebSocket connections.
 Streams:
 - OKX USDT swaps (wss://ws.okx.com:8443/ws/v5/public): bbo-tbt, books5, trades
   (bbo-tbt and books5 kept as distinct channels because cadences differ).
-- Binance USD-M USDT perps (wss://fstream.binance.com/stream):
-  bookTicker, depth5@100ms, aggTrade (m=True -> sell aggressor "A", m=False -> buy "B").
+- Binance USD-M USDT perps (split across /public/stream and /market/stream;
+  legacy /stream returns 0 aggTrade frames on info-gw2):
+  - wss://fstream.binance.com/public/stream: bookTicker, depth5@100ms
+  - wss://fstream.binance.com/market/stream: aggTrade (m=True -> sell aggressor "A", m=False -> buy "B")
 - Binance Spot FX (wss://stream.binance.com:9443/ws/usdcusdt@bookTicker):
   contemporaneous USDCUSDT BBO for USDT->USDC conversion.
 """
@@ -31,7 +33,8 @@ import aiohttp
 
 OKX_WS = "wss://ws.okx.com:8443/ws/v5/public"
 OKX_REST = "https://www.okx.com"
-BINANCE_USDM_WS = "wss://fstream.binance.com/stream"
+BINANCE_USDM_PUBLIC_WS = "wss://fstream.binance.com/public/stream"
+BINANCE_USDM_MARKET_WS = "wss://fstream.binance.com/market/stream"
 BINANCE_USDM_REST = "https://fapi.binance.com"
 BINANCE_SPOT_WS = "wss://stream.binance.com:9443/ws/usdcusdt@bookTicker"
 
@@ -126,13 +129,18 @@ def okx_subscription_message(coins: list[str]) -> dict[str, Any]:
     }
 
 
-def binance_usdm_stream_url(coins: list[str]) -> str:
+def binance_usdm_public_stream_url(coins: list[str]) -> str:
     streams = [
         f"{coin.lower()}usdt@{suffix}"
         for coin in coins
-        for suffix in ("bookTicker", "depth5@100ms", "aggTrade")
+        for suffix in ("bookTicker", "depth5@100ms")
     ]
-    return f"{BINANCE_USDM_WS}?streams={'/'.join(streams)}"
+    return f"{BINANCE_USDM_PUBLIC_WS}?streams={'/'.join(streams)}"
+
+
+def binance_usdm_market_stream_url(coins: list[str]) -> str:
+    streams = [f"{coin.lower()}usdt@aggTrade" for coin in coins]
+    return f"{BINANCE_USDM_MARKET_WS}?streams={'/'.join(streams)}"
 
 
 def parse_okx_instruments(payload: dict[str, Any], coins: list[str]) -> dict[str, dict[str, Any]]:
@@ -745,7 +753,16 @@ async def capture(
                             asyncio.create_task(
                                 ws_worker(
                                     "binance_usdm",
-                                    binance_usdm_stream_url(coins),
+                                    binance_usdm_public_stream_url(coins),
+                                    parse_binance_usdm_message,
+                                )
+                            )
+                        )
+                        workers.append(
+                            asyncio.create_task(
+                                ws_worker(
+                                    "binance_usdm",
+                                    binance_usdm_market_stream_url(coins),
                                     parse_binance_usdm_message,
                                 )
                             )
