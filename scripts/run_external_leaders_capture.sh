@@ -16,6 +16,11 @@ else
 fi
 root="${EXTERNAL_LEADERS_DAILY_ROOT:-data/external_leaders_daily}"
 max_disk_pct="${EXTERNAL_MAX_DISK_PCT:-80}"
+segment_seconds="${EXTERNAL_SEGMENT_SECONDS:-86400}"
+if ! [[ "$segment_seconds" =~ ^[0-9]+$ ]] || (( segment_seconds < 600 || segment_seconds > 86400 )); then
+    echo "EXTERNAL_SEGMENT_SECONDS must be an integer in [600, 86400], got: $segment_seconds" >&2
+    exit 2
+fi
 extra_args=()
 if [ -n "${EXTERNAL_EXTRA_ARGS:-}" ]; then
     read -r -a extra_args <<< "$EXTERNAL_EXTRA_ARGS"
@@ -44,7 +49,9 @@ done
 
 while (( ! stop )); do
     now=$(date -u +%s)
-    planned_end=$(( (now / 86400 + 1) * 86400 ))
+    day_end=$(( (now / 86400 + 1) * 86400 ))
+    seg_end=$(( (now / segment_seconds + 1) * segment_seconds ))
+    planned_end=$(( seg_end < day_end ? seg_end : day_end ))
     duration=$(( planned_end - now ))
     if (( duration < 300 )); then sleep "$duration" & wait $!; continue; fi
     out="$root/ext_leaders_$(date -u -d "@$now" +%Y%m%dT%H%M%S)"

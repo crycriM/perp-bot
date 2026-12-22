@@ -564,10 +564,13 @@ async def capture(
             if rec.get("exchange_seq") is not None:
                 last_seq[key] = rec["exchange_seq"]
         elif rec["venue"] == "binance_usdm" and rec["channel"] == "aggTrade":
-            first_tid = data.get("first_trade_id")
-            last_tid = data.get("last_trade_id")
-            prev_last = last_seq.get(key)
-            if prev_last is not None and first_tid is not None and int(first_tid) > int(prev_last) + 1:
+            # Binance USD-M raw trade IDs (f/l) can skip 1 on internal/ADL/RPI fills
+            # while agg_trade_id (a) remains strictly consecutive for the public stream.
+            agg_id = data.get("agg_trade_id")
+            if agg_id is None:
+                agg_id = rec.get("exchange_seq")
+            prev_agg = last_seq.get(key)
+            if prev_agg is not None and agg_id is not None and int(agg_id) > int(prev_agg) + 1:
                 gaps += 1
                 log_conn(
                     "gap",
@@ -575,11 +578,11 @@ async def capture(
                     connection_id=rec["connection_id"],
                     channel=rec["channel"],
                     symbol=rec["symbol"],
-                    expected_first_trade_id=int(prev_last) + 1,
-                    actual_first_trade_id=int(first_tid),
+                    expected_agg_trade_id=int(prev_agg) + 1,
+                    actual_agg_trade_id=int(agg_id),
                 )
-            if last_tid is not None:
-                last_seq[key] = int(last_tid)
+            if agg_id is not None:
+                last_seq[key] = int(agg_id)
 
     def enqueue(rec: dict[str, Any]) -> None:
         nonlocal max_queue_depth, dropped_records
