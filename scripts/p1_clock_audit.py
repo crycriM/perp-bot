@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Obs:
     venue: str
     channel: str
@@ -98,11 +98,13 @@ def _mid_from_ext_book(data: dict[str, Any]) -> Optional[float]:
     return 0.5 * (b_px + a_px)
 
 
-def _iter_jsonl_gz(path: Path):
+def _iter_jsonl_gz(path: Path, *, needle: Optional[str] = None):
     if not path.exists():
         return
     with gzip.open(path, "rt", encoding="utf-8") as fh:
         for line in fh:
+            if needle is not None and needle not in line:
+                continue
             line = line.strip()
             if not line:
                 continue
@@ -141,7 +143,8 @@ def _load_external_obs(seg_dir: Path, coin: str) -> list[_Obs]:
 def _load_venue_lob_obs(seg_dir: Path, venue: str, coin: str) -> list[_Obs]:
     obs: list[_Obs] = []
     coin_up = coin.upper()
-    for rec in _iter_jsonl_gz(seg_dir / "events.jsonl.gz"):
+    needle = f'"{coin_up}"'
+    for rec in _iter_jsonl_gz(seg_dir / "events.jsonl.gz", needle=needle):
         rx_ms = rec.get("received_at_ms")
         if rx_ms is None:
             continue
@@ -226,7 +229,9 @@ def _load_ops_meta(seg_dir: Path, label: str) -> dict[str, Any]:
                 continue
             row = json.loads(line)
             ev = row.get("event")
-            venue_key = str(row.get("venue") or row.get("coin") or label)
+            base_key = str(row.get("venue") or row.get("coin") or label)
+            url = row.get("url")
+            venue_key = f"{base_key}:{url}" if url else base_key
             if ev == "connect":
                 if venue_key in connects_seen:
                     reconnects += 1
@@ -236,7 +241,14 @@ def _load_ops_meta(seg_dir: Path, label: str) -> dict[str, Any]:
                 gaps += 1
 
     compressed_bytes = int(summary.get("compressed_bytes") or (events_path.stat().st_size if events_path.exists() else 0))
-    duration_s = float(summary.get("elapsed_s") or summary.get("duration_s") or 0.0)
+    elapsed_s = summary.get("elapsed_s")
+    if elapsed_s is not None and float(elapsed_s) > 0:
+        duration_s = float(elapsed_s)
+    elif summary.get("started_at_ms") is not None and summary.get("finished_at_ms") is not None:
+        span_s = (float(summary["finished_at_ms"]) - float(summary["started_at_ms"])) / 1000.0
+        duration_s = span_s if span_s > 0 else float(summary.get("duration_s") or 0.0)
+    else:
+        duration_s = float(summary.get("duration_s") or 0.0)
     dropped_records = int(summary.get("dropped_records") or 0)
     coins = summary.get("coins") or summary.get("symbols") or []
     return {
@@ -365,20 +377,45 @@ def analyze_segments(
     bucket_ms: int = 100,
     min_usable_pct: float = 99.0,
     panel_coins: int = 3,
+    overlap_only: bool = False,
 ) -> dict[str, Any]:
     coin = coin.upper()
     all_obs: list[_Obs] = []
+    source_obs_ranges: list[tuple[int, int]] = []
     ops_parts: list[dict[str, Any]] = []
 
     if external_dir is not None:
-        all_obs.extend(_load_external_obs(external_dir, coin))
+        ext_obs = _load_external_obs(external_dir, coin)
+        all_obs.extend(ext_obs)
+        if ext_obs:
+            source_obs_ranges.append((min(o.rx_ms for o in ext_obs), max(o.rx_ms for o in ext_obs)))
         ops_parts.append(_load_ops_meta(external_dir, "external"))
     if lighter_dir is not None:
-        all_obs.extend(_load_venue_lob_obs(lighter_dir, "lighter", coin))
+        l_obs = _load_venue_lob_obs(lighter_dir, "lighter", coin)
+        all_obs.extend(l_obs)
+        if l_obs:
+            source_obs_ranges.append((min(o.rx_ms for o in l_obs), max(o.rx_ms for o in l_obs)))
         ops_parts.append(_load_ops_meta(lighter_dir, "lighter"))
     if hl_dir is not None:
-        all_obs.extend(_load_venue_lob_obs(hl_dir, "hl", coin))
+        h_obs = _load_venue_lob_obs(hl_dir, "hl", coin)
+        all_obs.extend(h_obs)
+        if h_obs:
+            source_obs_ranges.append((min(o.rx_ms for o in h_obs), max(o.rx_ms for o in h_obs)))
         ops_parts.append(_load_ops_meta(hl_dir, "hl"))
+
+    ov_window_ms: Optional[tuple[int, int]] = None
+    if overlap_only and len(source_obs_ranges) >= 2:
+        ov_start_ms = max(r[0] for r in source_obs_ranges)
+        ov_end_ms = min(r[1] for r in source_obs_ranges)
+        ov_window_ms = (ov_start_ms, ov_end_ms)
+
+    full_grouped_rx: dict[str, list[int]] = defaultdict(list)
+    for obs in all_obs:
+        full_grouped_rx[f"{obs.venue}:{obs.channel}"].append(obs.rx_ms)
+
+    if ov_window_ms is not None:
+        ov_start_ms, ov_end_ms = ov_window_ms
+        all_obs = [o for o in all_obs if ov_start_ms <= o.rx_ms <= ov_end_ms]
 
     grouped: dict[str, list[_Obs]] = defaultdict(list)
     for obs in all_obs:
@@ -401,14 +438,18 @@ def analyze_segments(
         required_freshness_ms["hl:l2Book"] = int(hl_book_fresh_s * 1000)
 
     if all_obs and required_freshness_ms:
-        min_rx_s = min(o.rx_ms for o in all_obs) // 1000
-        max_rx_s = max(o.rx_ms for o in all_obs) // 1000
+        if ov_window_ms is not None:
+            min_rx_s = ov_window_ms[0] // 1000
+            max_rx_s = ov_window_ms[1] // 1000
+        else:
+            min_rx_s = min(o.rx_ms for o in all_obs) // 1000
+            max_rx_s = max(o.rx_ms for o in all_obs) // 1000
         total_seconds = max(1, (max_rx_s - min_rx_s) + 1)
         eval_times_ms = [(min_rx_s + i + 1) * 1000 for i in range(total_seconds)]
         per_ch_masks: dict[str, list[bool]] = {}
         per_ch_usable_pct: dict[str, float] = {}
         for ch_key, max_age_ms in required_freshness_ms.items():
-            rx_sorted = sorted(o.rx_ms for o in grouped.get(ch_key, []))
+            rx_sorted = sorted(full_grouped_rx.get(ch_key, []))
             mask = _channel_fresh_mask(rx_sorted, eval_times_ms, max_age_ms)
             per_ch_masks[ch_key] = mask
             per_ch_usable_pct[ch_key] = 100.0 * sum(mask) / total_seconds
@@ -481,6 +522,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--bucket-ms", type=int, default=100)
     parser.add_argument("--min-usable-pct", type=float, default=99.0)
     parser.add_argument("--panel-coins", type=int, default=3)
+    parser.add_argument("--overlap-only", action="store_true")
     args = parser.parse_args(argv)
 
     if args.external_dir is None and args.lighter_dir is None and args.hl_dir is None:
@@ -497,6 +539,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         bucket_ms=args.bucket_ms,
         min_usable_pct=args.min_usable_pct,
         panel_coins=args.panel_coins,
+        overlap_only=args.overlap_only,
     )
     rendered = json.dumps(report, indent=2) + "\n"
     if args.output is not None:
