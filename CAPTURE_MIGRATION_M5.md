@@ -11,6 +11,10 @@ Run the four collectors on m5. Keep Studio-c as the sole archive writer. Drain t
 - **Offload (m5 crontab, `perp-offload`):** Lighter/HL/Aster use `PERP_OFFLOAD_HOST=localhost PERP_OFFLOAD_BASE=prod/perp-bot/data`, and external leaders still pulls from info-gw2. Everything lands in `/mnt/data2`.
 - Studio-c Data2 history (97 GiB) is being copied to `/mnt/data2`. Verify with `rsync --checksum --dry-run`, then re-seal `lighter_lob_holdout`. At about 86 % full, `/mnt/data2` has roughly 20 days of runway.
 
+## Lighter equity coverage (22 Dec, 23 UTC)
+
+Expand daily capture from 19 to 21 markets with NVDA (110) and TSLA (112), both at standard depth. For hedge comparisons align Lighter with HL xyz:NVDA / xyz:TSLA and Aster NVDAUSDT / TSLAUSDT using overlapping exchange timestamps only. The first Lighter segment after restart is partial. Check coverage on all three venues before using 23 Dec as a full UTC day.
+
 ## Interim: m5 is the archive writer (22 Dec, 18:21 UTC)
 
 Studio-c is going offline, so the four offload jobs now run from m5's crontab (block `perp-offload`, same minutes) with `*_MOUNT=/mnt/data2`: info-gw2 → `/mnt/data2/<archive>/` (separate partition, 138 GiB free). Scripts are unchanged; previous crontab saved in `~/prod/crontab.bak.20261222T1821`. Logs: `~/.local/state/*-offload.log`.

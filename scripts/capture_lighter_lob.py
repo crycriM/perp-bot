@@ -40,6 +40,8 @@ DEFAULT_SYMBOLS = {
     "COIN": 109, "XAU": 92, "QQQ": 129,
     # 2026-11-12 mid-band extension (25th-75th volume percentile crypto).
     "ONDO": 38, "CRV": 36, "ETHFI": 64, "ZRO": 60, "SUI": 16, "AERO": 65,
+    # Cross-venue equity perps, verified via orderBookDetails 2026-12-22 UTC.
+    "NVDA": 110, "TSLA": 112,
 }
 PING_INTERVAL_S = 30
 SOCKETS_PER_MARKET = 2

@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import capture_lighter_lob
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "lighter_order_book_details_sample.json"
-EXPECTED_19 = tuple(sym for sym in capture_lighter_lob.DEFAULT_SYMBOLS if sym != "NATGAS")
+EXPECTED_MARKETS = tuple(sym for sym in capture_lighter_lob.DEFAULT_SYMBOLS if sym != "NATGAS")
 
 
 def _load_fixture() -> dict:
@@ -36,7 +36,7 @@ def test_snapshot_parses_fixture_and_warns_on_below_4x(tmp_path, capsys):
     data = json.loads(out_path.read_text())
     assert data["fetched_at"] == "2026-12-06T23:44:45Z"
     assert data["input_sha256"] == hashlib.sha256(FIXTURE_PATH.read_bytes()).hexdigest()
-    assert set(data["markets"]) == set(EXPECTED_19)
+    assert set(data["markets"]) == set(EXPECTED_MARKETS)
     assert "NATGAS" not in data["markets"]
 
     eth = data["markets"]["ETH"]
@@ -133,7 +133,7 @@ def test_ignores_duplicate_non_target_markets():
         {"symbol": "ASELS", "market_id": 8286, "market_type": "perp", "status": "inactive"},
     ])
     result = snap.build_snapshot(json.dumps(payload).encode("utf-8"), fetched_at="2026-12-06T23:44:45Z")
-    assert set(result["markets"]) == set(EXPECTED_19)
+    assert set(result["markets"]) == set(EXPECTED_MARKETS)
 
 
 def test_fetches_from_mainnet_rest_when_input_absent(tmp_path, monkeypatch):

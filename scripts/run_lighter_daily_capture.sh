@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Continuous Lighter capture for the 2026-11-12 research universe, cut into
+# Continuous Lighter capture for the research universe, cut into
 # segments that end at each UTC midnight. A finished segment gets settled funding
 # fetched in the background (the next segment starts at once), then DONE;
 # scripts/offload_lighter_captures.sh only moves segments that have DONE.
@@ -13,7 +13,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 py="$repo_root/.venv/bin/python"
 symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE CRCL COIN XAU QQQ
-         ONDO CRV ETHFI ZRO SUI AERO)
+         ONDO CRV ETHFI ZRO SUI AERO NVDA TSLA)
 root="${LIGHTER_DAILY_ROOT:-data/lighter_daily}"
 deep_symbols_raw="${LIGHTER_DEEP_SYMBOLS:-BTC ETH SOL}"
 deep_book_depth="${LIGHTER_DEEP_BOOK_DEPTH:-100}"
