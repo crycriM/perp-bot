@@ -71,6 +71,15 @@ def test_resolve_markets_covers_the_2026_11_12_research_universe():
     }
 
 
+def test_daily_capture_includes_cross_venue_equity_perps():
+    runner = Path(__file__).resolve().parents[1] / "scripts/run_lighter_daily_capture.sh"
+    symbols = runner.read_text().split("symbols=(", 1)[1].split(")", 1)[0].split()
+    markets = resolve_markets(tuple(symbols))
+    assert len(markets) == len(symbols)
+    assert markets["NVDA"] == 110
+    assert markets["TSLA"] == 112
+
+
 def test_planned_capture_end_caps_runtime_duration():
     now = 1000.0
     assert _capture_duration(86400.0, planned_end_ts=now + 5.0, now_ts=now) == 5.0
