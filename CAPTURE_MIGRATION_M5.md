@@ -4,6 +4,13 @@ Plan · 22 December 2026 · Segment times in UTC · m5 prepared 17:30 UTC (step 
 
 Run the four collectors on m5. Keep Studio-c as the sole archive writer. Drain the final closed info-gw2 segments directly to Studio-c Data2 with non-destructive rsync (no bounce through m5), then use the existing rsync jobs for ongoing pulls from m5. Leave DLMM swaps, gateway and execution services untouched.
 
+## State after cutover (22 Dec, 21:45 UTC)
+
+- **Lighter, HL, Aster: m5.** Units enabled since 19:27:20 UTC. info-gw2 units stopped and disabled at 19:44:28 UTC; their final segments (`*_20261222T1441xx`, `DONE` present) were pulled to `/mnt/data2` at 20:23–20:33 UTC, and info-gw2's roots are empty. Overlap 19:27:20–19:44:28 UTC: both raw copies are archived, so trim 2026-12-22 before `split_lighter_day.py` / `check_lighter_days.py`. During the 19:30–19:40 overlap, trades matched exactly and Lighter books were +2 % on m5.
+- **External leaders: stays on info-gw2.** On m5, Binance USD-M `bookTicker`/`depth5` arrive 5–30 s late and growing (p50 5.6 s vs 0.10 s on info-gw2), with 10 % fewer updates, reconnects and `aggTrade` ID gaps. Socket Recv-Q was 0 and CPU idle, and OKX in the same process ran at about 140 ms, so the cause is the m5 → Binance network path, not the host. The m5 unit is to be disabled; its 2026-12-22 segment is lagged and not archived.
+- **Offload (m5 crontab, `perp-offload`):** Lighter/HL/Aster use `PERP_OFFLOAD_HOST=localhost PERP_OFFLOAD_BASE=prod/perp-bot/data`, and external leaders still pulls from info-gw2. Everything lands in `/mnt/data2`.
+- Studio-c Data2 history (97 GiB) is being copied to `/mnt/data2`. Verify with `rsync --checksum --dry-run`, then re-seal `lighter_lob_holdout`. At about 86 % full, `/mnt/data2` has roughly 20 days of runway.
+
 ## Interim: m5 is the archive writer (22 Dec, 18:21 UTC)
 
 Studio-c is going offline, so the four offload jobs now run from m5's crontab (block `perp-offload`, same minutes) with `*_MOUNT=/mnt/data2`: info-gw2 → `/mnt/data2/<archive>/` (separate partition, 138 GiB free). Scripts are unchanged; previous crontab saved in `~/prod/crontab.bak.20261222T1821`. Logs: `~/.local/state/*-offload.log`.
