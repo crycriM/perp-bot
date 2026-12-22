@@ -246,3 +246,61 @@ def test_clock_audit_cli_writes_json_report(tmp_path):
     assert "differential_rx_lag_ms" in loaded
     assert "data_gate" in loaded
     assert "operations" in loaded
+
+
+def test_clock_audit_distinct_urls_same_venue_not_counted_as_reconnect(tmp_path):
+    ext_dir, _, _ = _write_multi_venue_fixture(tmp_path, duration_s=20)
+    base_ms = 1_700_000_000_000
+    (ext_dir / "connections.jsonl").write_text(
+        json.dumps({"event": "connect", "venue": "binance_usdm", "url": "wss://fstream.binance.com/public/stream", "received_at_ms": base_ms}) + "\n"
+        + json.dumps({"event": "connect", "venue": "binance_usdm", "url": "wss://fstream.binance.com/market/stream", "received_at_ms": base_ms + 5}) + "\n"
+        + json.dumps({"event": "disconnect", "venue": "binance_usdm", "url": "wss://fstream.binance.com/public/stream", "received_at_ms": base_ms + 5000}) + "\n"
+        + json.dumps({"event": "connect", "venue": "binance_usdm", "url": "wss://fstream.binance.com/public/stream", "received_at_ms": base_ms + 5500}) + "\n"
+    )
+    report = audit.analyze_segments(external_dir=ext_dir, coin="ETH")
+    # Two initial connects on different URLs = 0 reconnects; 1 subsequent connect on /public/stream = 1 reconnect
+    assert report["operations"]["reconnects"] == 1
+
+
+def test_clock_audit_uses_actual_elapsed_for_early_stopped_segment(tmp_path):
+    _, lighter_dir, _ = _write_multi_venue_fixture(tmp_path, duration_s=20)
+    comp_bytes = (lighter_dir / "events.jsonl.gz").stat().st_size
+    # Planned duration_s = 36000, actual elapsed = 18000 (stopped early at half)
+    (lighter_dir / "summary.json").write_text(json.dumps({
+        "symbols": ["ETH"],
+        "duration_s": 36000.0,
+        "started_at_ms": 1_700_000_000_000,
+        "finished_at_ms": 1_700_018_000_000,
+        "compressed_bytes": comp_bytes,
+    }))
+    report = audit.analyze_segments(lighter_dir=lighter_dir, coin="ETH")
+    src = report["operations"]["sources"][0]
+    assert src["duration_s"] == pytest.approx(18000.0)
+    assert src["compressed_bytes_per_day"] == pytest.approx(comp_bytes * (86400.0 / 18000.0))
+
+
+def test_clock_audit_overlap_only_restricts_window_to_shared_span(tmp_path):
+    ext_dir, lighter_dir, _ = _write_multi_venue_fixture(tmp_path, duration_s=100)
+    # Trim lighter events to [20s, 70s) only, while external spans [0s, 100s)
+    base_ms = 1_700_000_000_000
+    trimmed = []
+    with gzip.open(lighter_dir / "events.jsonl.gz", "rt") as fh:
+        for line in fh:
+            rec = json.loads(line)
+            if base_ms + 20_000 <= rec["received_at_ms"] < base_ms + 70_000:
+                trimmed.append(rec)
+    _write_gz(lighter_dir / "events.jsonl.gz", trimmed)
+
+    # Without overlap_only: union is ~100 s -> lighter usable ~50% -> fails gate
+    full_report = audit.analyze_segments(external_dir=ext_dir, lighter_dir=lighter_dir, coin="ETH")
+    assert full_report["data_gate"]["passes_data_gate"] is False
+
+    # With overlap_only: intersection is ~50 s -> both channels ~100% -> passes gate
+    ov_report = audit.analyze_segments(
+        external_dir=ext_dir,
+        lighter_dir=lighter_dir,
+        coin="ETH",
+        overlap_only=True,
+    )
+    assert ov_report["data_gate"]["passes_data_gate"] is True
+    assert 45 <= ov_report["data_gate"]["total_seconds"] <= 55
