@@ -4,6 +4,14 @@ Plan · 22 December 2026 · Segment times in UTC · m5 prepared 17:30 UTC (step 
 
 Run the four collectors on m5. Keep Studio-c as the sole archive writer. Drain the final closed info-gw2 segments directly to Studio-c Data2 with non-destructive rsync (no bounce through m5), then use the existing rsync jobs for ongoing pulls from m5. Leave DLMM swaps, gateway and execution services untouched.
 
+## Interim: m5 is the archive writer (22 Dec, 18:21 UTC)
+
+Studio-c is going offline, so the four offload jobs now run from m5's crontab (block `perp-offload`, same minutes) with `*_MOUNT=/mnt/data2`: info-gw2 → `/mnt/data2/<archive>/` (separate partition, 138 GiB free). Scripts are unchanged; previous crontab saved in `~/prod/crontab.bak.20261222T1821`. Logs: `~/.local/state/*-offload.log`.
+
+- **Studio-c's four cron entries must be commented out before it comes back online.** Two pullers using `--remove-source-files` would split segments across archives.
+- History stays on Studio-c Data2 and new segments land on m5 `/mnt/data2`. Reconcile with a non-destructive rsync and a SHA-256 manifest once both are up, or keep m5 as the archive. In section 3.5, the drain target becomes `/mnt/data2` if Studio-c is still offline.
+- After the collector cutover the source is m5 itself: switch these jobs to a local source (offload base `prod/perp-bot/data`, see section 2) rather than SSH to info-gw2.
+
 ## Verified baseline
 
 Studio-c runs the following hourly jobs from this checkout. Sources are relative to ~/apps/perp-bot/data/ on info-gw2 and ~/prod/perp-bot/data/ on m5; archives go to /media/christian/Data2/.
