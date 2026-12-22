@@ -15,7 +15,7 @@ py="$repo_root/.venv/bin/python"
 symbols=(ETH BTC SOL NEAR AAVE ENA AVAX VVV HYPE CRCL COIN XAU QQQ
          ONDO CRV ETHFI ZRO SUI AERO NVDA TSLA)
 root="${LIGHTER_DAILY_ROOT:-data/lighter_daily}"
-deep_symbols_raw="${LIGHTER_DEEP_SYMBOLS:-BTC ETH SOL}"
+deep_symbols_raw="${LIGHTER_DEEP_SYMBOLS:-ETH}"
 deep_book_depth="${LIGHTER_DEEP_BOOK_DEPTH:-100}"
 max_disk_pct="${LIGHTER_MAX_DISK_PCT:-80}"
 deep_args=()
