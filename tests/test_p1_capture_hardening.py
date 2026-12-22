@@ -410,4 +410,4 @@ def test_lighter_systemd_service_memory_limits_and_runner_script():
     assert "--deep-symbols" in runner_text
     assert "--deep-book-depth" in runner_text
     assert "--max-disk-pct" in runner_text
-    assert "BTC ETH SOL" in runner_text
+    assert 'LIGHTER_DEEP_SYMBOLS:-ETH' in runner_text
