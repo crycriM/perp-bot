@@ -8,8 +8,8 @@
 # permission removed (a speed bump, not security).
 set -euo pipefail
 
-host="info-gw2"
-remote_root="apps/perp-bot/data/lighter_daily"
+host="${PERP_OFFLOAD_HOST:-info-gw2}"
+remote_root="${PERP_OFFLOAD_BASE:-apps/perp-bot/data}/lighter_daily"
 mount="${LIGHTER_MOUNT:-/media/christian/Data2}"
 archive="$mount/lighter_lob"
 

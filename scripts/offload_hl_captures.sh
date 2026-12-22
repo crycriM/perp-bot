@@ -6,8 +6,8 @@
 # deletes the remote copy only once it has landed.
 set -euo pipefail
 
-host="info-gw2"
-remote_root="apps/perp-bot/data/hl_daily"
+host="${PERP_OFFLOAD_HOST:-info-gw2}"
+remote_root="${PERP_OFFLOAD_BASE:-apps/perp-bot/data}/hl_daily"
 mount="${HL_MOUNT:-/media/christian/Data2}"
 archive="$mount/hl_lob"
 

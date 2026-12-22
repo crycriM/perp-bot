@@ -4,8 +4,8 @@
 # laptop is off or the archive disk is unmounted, so missed runs simply catch up.
 set -euo pipefail
 
-host="${EXTERNAL_OFFLOAD_HOST:-info-gw2}"
-remote_root="apps/perp-bot/data/external_leaders_daily"
+host="${EXTERNAL_OFFLOAD_HOST:-${PERP_OFFLOAD_HOST:-info-gw2}}"
+remote_root="${PERP_OFFLOAD_BASE:-apps/perp-bot/data}/external_leaders_daily"
 mount="${EXTERNAL_MOUNT:-/media/christian/Data2}"
 archive="$mount/external_leaders"
 

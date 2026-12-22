@@ -10,7 +10,7 @@ Studio-c is going offline, so the four offload jobs now run from m5's crontab (b
 
 - **Studio-c's four cron entries must be commented out before it comes back online.** Two pullers using `--remove-source-files` would split segments across archives.
 - History stays on Studio-c Data2 and new segments land on m5 `/mnt/data2`. Reconcile with a non-destructive rsync and a SHA-256 manifest once both are up, or keep m5 as the archive. In section 3.5, the drain target becomes `/mnt/data2` if Studio-c is still offline.
-- After the collector cutover the source is m5 itself: switch these jobs to a local source (offload base `prod/perp-bot/data`, see section 2) rather than SSH to info-gw2.
+- After the collector cutover the source is m5 itself: add `PERP_OFFLOAD_HOST=localhost PERP_OFFLOAD_BASE=prod/perp-bot/data` to the four cron lines (implemented, 7415390+; `ssh localhost` works under cron's environment).
 
 ## Verified baseline
 

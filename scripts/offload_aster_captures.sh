@@ -6,8 +6,8 @@
 # deletes the remote copy only once it has landed.
 set -euo pipefail
 
-host="info-gw2"
-remote_root="apps/perp-bot/data/aster_daily"
+host="${PERP_OFFLOAD_HOST:-info-gw2}"
+remote_root="${PERP_OFFLOAD_BASE:-apps/perp-bot/data}/aster_daily"
 mount="${ASTER_MOUNT:-/media/christian/Data2}"
 archive="$mount/aster_lob"
 
