@@ -564,6 +564,7 @@ def test_systemd_unit_and_shell_scripts():
     assert "EXTERNAL_LEADERS_DAILY_ROOT" in runner_text
     assert "EXTERNAL_CAPTURE_COINS" in runner_text
     assert "EXTERNAL_MAX_DISK_PCT" in runner_text
+    assert "EXTERNAL_SEGMENT_SECONDS" in runner_text
     assert "DONE" in runner_text
 
     offload_text = offload_path.read_text()
@@ -574,3 +575,73 @@ def test_systemd_unit_and_shell_scripts():
     assert "external_leaders" in offload_text
     assert "rsync -a --remove-source-files" in offload_text
     assert "DONE" in offload_text
+
+
+@pytest.mark.asyncio
+async def test_usdm_agg_trade_gap_tracks_agg_trade_id_not_raw_trade_id(tmp_path):
+    """Binance USD-M raw trade IDs (f/l) skip 1 on internal/RPI/ADL fills while
+    agg_trade_id (a) stays consecutive. Only skipped agg_trade_id is a stream gap."""
+    usdm_market_msgs = [
+        {
+            "stream": "ethusdt@aggTrade",
+            "data": {
+                "e": "aggTrade", "a": 100, "E": 1700000001005, "T": 1700000001000,
+                "s": "ETHUSDT", "p": "2000.0", "q": "1.0", "f": 500, "l": 500, "m": False,
+            },
+        },
+        # Consecutive agg_trade_id=101, but raw trade id 501 skipped -> NOT a stream gap
+        {
+            "stream": "ethusdt@aggTrade",
+            "data": {
+                "e": "aggTrade", "a": 101, "E": 1700000001105, "T": 1700000001100,
+                "s": "ETHUSDT", "p": "2000.1", "q": "2.0", "f": 502, "l": 505, "m": True,
+            },
+        },
+        # Skipped agg_trade_id=102 -> TRUE stream gap
+        {
+            "stream": "ethusdt@aggTrade",
+            "data": {
+                "e": "aggTrade", "a": 103, "E": 1700000001205, "T": 1700000001200,
+                "s": "ETHUSDT", "p": "2000.2", "q": "0.5", "f": 506, "l": 506, "m": False,
+            },
+        },
+    ]
+    usdm_public_msgs = [
+        {
+            "stream": "ethusdt@bookTicker",
+            "data": {
+                "e": "bookTicker", "u": 1, "E": 1700000001005, "T": 1700000001000,
+                "s": "ETHUSDT", "b": "2000.0", "B": "1", "a": "2000.1", "A": "1",
+            },
+        },
+        {
+            "stream": "ethusdt@depth5@100ms",
+            "data": {
+                "e": "depthUpdate", "u": 2, "E": 1700000001005, "T": 1700000001000,
+                "s": "ETHUSDT", "b": [["2000.0", "1"]], "a": [["2000.1", "1"]],
+            },
+        },
+    ]
+    spot_msgs = [
+        {"u": 3, "s": "USDCUSDT", "b": "0.9999", "B": "1000", "a": "1.0000", "A": "1000"},
+    ]
+    fake_session = _make_fake_session(
+        {
+            "fstream.binance.com/public/stream": usdm_public_msgs,
+            "fstream.binance.com/market/stream": usdm_market_msgs,
+            "stream.binance.com": spot_msgs,
+        }
+    )
+    out_dir = tmp_path / "ext_leaders_agg_gap"
+    with patch.object(cel.aiohttp, "ClientSession", fake_session), \
+            patch.object(cel, "_disk_usage_pct", return_value=30.0), \
+            patch.object(cel, "_sample_clock_bounds", return_value={"available": False, "source": "chronyc"}):
+        summary = await cel.capture(["ETH"], duration=0.25, output_dir=out_dir, skip_okx=True)
+
+    assert summary["gaps"] == 1
+    conn_events = [json.loads(line) for line in (out_dir / "connections.jsonl").read_text().splitlines()]
+    gap_events = [e for e in conn_events if e["event"] == "gap"]
+    assert len(gap_events) == 1
+    assert gap_events[0]["channel"] == "aggTrade"
+    assert gap_events[0]["expected_agg_trade_id"] == 102
+    assert gap_events[0]["actual_agg_trade_id"] == 103
