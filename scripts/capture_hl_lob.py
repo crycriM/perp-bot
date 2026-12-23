@@ -54,12 +54,15 @@ def _capture_duration(duration: float, planned_end_ts: Optional[float], now_ts: 
     return min(duration, remaining)
 
 
-def subscription_messages(coins: list[str]) -> list[dict]:
-    return [
-        {"method": "subscribe", "subscription": {"type": channel, "coin": coin}}
-        for coin in coins
-        for channel in ("l2Book", "bbo", "trades")
-    ]
+def subscription_messages(coins: list[str], *, include_full_book: bool = True) -> list[dict]:
+    msgs: list[dict] = []
+    for coin in coins:
+        msgs.append({"method": "subscribe", "subscription": {"type": "l2Book", "coin": coin, "fast": True}})
+        if include_full_book:
+            msgs.append({"method": "subscribe", "subscription": {"type": "l2Book", "coin": coin}})
+        msgs.append({"method": "subscribe", "subscription": {"type": "bbo", "coin": coin}})
+        msgs.append({"method": "subscribe", "subscription": {"type": "trades", "coin": coin}})
+    return msgs
 
 
 def _count_message(counts: dict, message: dict) -> None:
@@ -87,6 +90,7 @@ async def capture(
     *,
     planned_end_ts: Optional[float] = None,
     max_disk_pct: float = DEFAULT_MAX_DISK_PCT,
+    include_full_book: bool = True,
 ) -> dict:
     if not 0 < max_disk_pct <= 100:
         raise ValueError("max_disk_pct must be in (0, 100]")
@@ -189,7 +193,7 @@ async def capture(
                                     log_connection("gap", **gap_entry)
                                     disconnected_at_ms = None
                                     disconnected_at_mono_ns = None
-                                for subscription in subscription_messages(coins):
+                                for subscription in subscription_messages(coins, include_full_book=include_full_book):
                                     await ws.send_json(subscription)
                                 last_rx = loop.time()
                                 while loop.time() < deadline and not stopped_by_disk_breaker:
@@ -306,6 +310,7 @@ async def capture(
         "stopped_by_disk_breaker": stopped_by_disk_breaker,
         "disk_usage_pct": round(last_disk_pct, 2),
         "max_disk_pct": max_disk_pct,
+        "include_full_book": include_full_book,
         "connections": connections,
         "reconnects": max(0, connections - 1),
         "gaps": gaps,
@@ -331,6 +336,8 @@ def main() -> int:
     parser.add_argument("--planned-end-ts", type=float, default=None)
     parser.add_argument("--max-disk-pct", type=float, default=DEFAULT_MAX_DISK_PCT,
                         help="halt capture when filesystem usage reaches this %% (default: 80.0)")
+    parser.add_argument("--fast-book-only", action="store_true",
+                        help="subscribe only to fast 5x5 l2Book (omit full 20x20 l2Book) to save disk")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if not 0 < args.duration <= 86400:
@@ -347,6 +354,7 @@ def main() -> int:
             output,
             planned_end_ts=args.planned_end_ts,
             max_disk_pct=args.max_disk_pct,
+            include_full_book=not args.fast_book_only,
         )
     )
     print(json.dumps(summary, indent=2))

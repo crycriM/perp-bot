@@ -518,7 +518,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--l1-fresh-s", type=float, default=2.0)
     parser.add_argument("--target-book-fresh-s", type=float, default=5.0)
-    parser.add_argument("--hl-book-fresh-s", type=float, default=10.0)
+    parser.add_argument(
+        "--hl-book-fresh-s",
+        type=float,
+        default=10.0,
+        help="max age (s) for hl:l2Book freshness gate; fast 5x5 (~0.54 s) passes default 10 s, legacy 20x20 (~18.3 s) requires >18.3 s",
+    )
     parser.add_argument("--bucket-ms", type=int, default=100)
     parser.add_argument("--min-usable-pct", type=float, default=99.0)
     parser.add_argument("--panel-coins", type=int, default=3)

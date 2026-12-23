@@ -51,15 +51,21 @@ MISMATCH_LIMIT = 3  # consecutive l2Book snapshots whose touch disagrees with th
 
 
 class BookOverlay:
-    """HL's public l2Book is throttled to ~5.5 s while `bbo` runs at block cadence.
+    """Layer HL's three public book feeds into a single consistent order book:
 
-    Keep the latest l2 depth and put the latest bbo touch on top of it. Shared by
-    the replay loader and the live Hummingbot connector patch so both see the same
-    book. Depth behind the touch is still up to ~5.5 s old.
+    - default `l2Book` (20 levels, ~18.3 s cadence) provides deeper liquidity;
+    - fast `l2Book` (`"fast": true`, 5 levels, ~540 ms cadence) refreshes the top of book;
+    - `bbo` (~200 ms L1) overlays the latest touch when strictly newer than depth.
+
+    Shared by the replay loader and the live Hummingbot connector patch so both
+    see the same book. Depth behind the fast layer is still up to ~18.3 s old.
     """
 
     def __init__(self):
         self._bids = self._asks = None
+        self._full_ts = None
+        self._fast_bids = self._fast_asks = None
+        self._fast_ts = None
         self._bbo = None
         self._history = deque(maxlen=128)  # (time_ms, bid_px, ask_px)
         self._mismatch = 0
@@ -69,28 +75,71 @@ class BookOverlay:
         """False once the bbo stream has silently stopped tracking the venue."""
         return self._mismatch < MISMATCH_LIMIT
 
-    def on_l2(self, time_ms, bids, asks):
+    def on_l2(self, time_ms, bids, asks, *, fast: bool = False):
         # The last bbo at/before the snapshot must show the snapshot's own touch.
         seen = next((h for h in reversed(self._history) if h[0] <= time_ms), None)
         self._mismatch = 0 if seen and seen[1:] == (bids[0][0], asks[0][0]) else self._mismatch + 1
-        self._bids, self._asks = tuple(bids), tuple(asks)
-        if self._bbo and self._bbo[0] > time_ms:
-            return self._apply()
-        return self._bids, self._asks
+        bids_t, asks_t = tuple(bids), tuple(asks)
+        if fast:
+            if self._fast_ts is None or time_ms >= self._fast_ts:
+                self._fast_bids, self._fast_asks = bids_t, asks_t
+                self._fast_ts = time_ms
+        else:
+            if self._full_ts is None or time_ms >= self._full_ts:
+                self._bids, self._asks = bids_t, asks_t
+                self._full_ts = time_ms
+        return self._apply()
+
+    def on_l2_fast(self, time_ms, bids, asks):
+        return self.on_l2(time_ms, bids, asks, fast=True)
+
+    def _promote_full_to_fast(self):
+        if self._full_ts is not None and (self._fast_ts is None or self._full_ts >= self._fast_ts):
+            self._fast_bids, self._fast_asks = self._bids, self._asks
+            self._fast_ts = self._full_ts
+        self._bids = self._asks = None
+        self._full_ts = None
 
     def on_bbo(self, time_ms, bid, ask):
         if bid is None or ask is None:
             return None
         if bid[0] >= ask[0]:
             raise ValueError("crossed bbo")
-        self._bbo = (time_ms, bid, ask)
+        if self._bbo is None or time_ms >= self._bbo[0]:
+            self._bbo = (time_ms, bid, ask)
         self._history.append((time_ms, bid[0], ask[0]))
-        return None if self._bids is None else self._apply()
+        if self._full_ts is None and self._fast_ts is None:
+            return None
+        return self._apply()
+
+    def _depth(self):
+        if self._fast_ts is not None and (self._full_ts is None or self._fast_ts > self._full_ts):
+            if self._full_ts is None:
+                return self._fast_bids, self._fast_asks
+            bid_floor = self._fast_bids[-1][0]
+            ask_ceil = self._fast_asks[-1][0]
+            bids = self._fast_bids + tuple(x for x in self._bids if x[0] < bid_floor)
+            asks = self._fast_asks + tuple(x for x in self._asks if x[0] > ask_ceil)
+            return bids, asks
+        return self._bids, self._asks
+
+    def _depth_ts(self):
+        if self._full_ts is None:
+            return self._fast_ts
+        if self._fast_ts is None:
+            return self._full_ts
+        return max(self._full_ts, self._fast_ts)
 
     def _apply(self):
-        _, bid, ask = self._bbo
-        return ((bid,) + tuple(x for x in self._bids if x[0] < bid[0]),
-                (ask,) + tuple(x for x in self._asks if x[0] > ask[0]))
+        bids, asks = self._depth()
+        if bids is None or asks is None:
+            return None
+        depth_ts = self._depth_ts()
+        if self._bbo and depth_ts is not None and self._bbo[0] > depth_ts:
+            _, bid, ask = self._bbo
+            return ((bid,) + tuple(x for x in bids if x[0] < bid[0]),
+                    (ask,) + tuple(x for x in asks if x[0] > ask[0]))
+        return bids, asks
 
 
 def _validate_book(bids, asks, source):
@@ -163,6 +212,7 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
     books: list[BacktestBook] = []
     trades_by_id: dict[object, Backtrade] = {}
     overlay = BookOverlay()
+    saw_full = False
 
     def add_book(time_ms, received, bids, asks):
         venue_ts = float(time_ms) / 1000.0
@@ -189,7 +239,17 @@ def load_lob_capture(path: Path, coin: str) -> LobReplayData:
                 bids = tuple((float(level["px"]), float(level["sz"])) for level in levels[0])
                 asks = tuple((float(level["px"]), float(level["sz"])) for level in levels[1])
                 _validate_book(bids, asks, coin)
-                add_book(data["time"], record.get("received_at_ms"), *overlay.on_l2(data["time"], bids, asks))
+                explicit_fast = record.get("fast")
+                if isinstance(explicit_fast, bool):
+                    is_fast = explicit_fast
+                elif len(bids) > 5 or len(asks) > 5:
+                    if not saw_full and overlay._full_ts is not None:
+                        overlay._promote_full_to_fast()
+                    saw_full = True
+                    is_fast = False
+                else:
+                    is_fast = saw_full
+                add_book(data["time"], record.get("received_at_ms"), *overlay.on_l2(data["time"], bids, asks, fast=is_fast))
             elif channel == "bbo" and isinstance(data, dict) and data.get("coin") == coin:
                 bid, ask = (None if not lvl else (float(lvl["px"]), float(lvl["sz"])) for lvl in data["bbo"])
                 merged = overlay.on_bbo(data["time"], bid, ask)
