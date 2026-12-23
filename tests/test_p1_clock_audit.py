@@ -299,6 +299,7 @@ def test_clock_audit_overlap_only_restricts_window_to_shared_span(tmp_path):
     ov_report = audit.analyze_segments(
         external_dir=ext_dir,
         lighter_dir=lighter_dir,
+        hl_dir=None,
         coin="ETH",
         overlap_only=True,
     )
@@ -365,3 +366,75 @@ def test_clock_audit_fast_l2book_passes_and_legacy_fails_10s_gate(tmp_path):
     relaxed = json.loads(out_json.read_text())
     assert relaxed["data_gate"]["required_freshness_s"]["hl:l2Book"] == pytest.approx(20.0)
     assert relaxed["data_gate"]["passes_data_gate"] is True
+
+
+def test_clock_audit_stitches_multiple_external_segments_and_day_discovery(tmp_path):
+    ext_dir, lighter_dir, hl_dir = _write_multi_venue_fixture(tmp_path, duration_s=100)
+    base_ms = 1_700_000_000_000
+
+    # Split the single external segment into two consecutive 50 s segments inside archive layout.
+    archive = tmp_path / "archive"
+    ext_seg1 = archive / "external_leaders" / "ext_leaders_20261224T000000"
+    ext_seg2 = archive / "external_leaders" / "ext_leaders_20261224T120000"
+    l_seg = archive / "lighter_lob" / "lighter_lob_20261224T000000"
+    h_seg = archive / "hl_lob" / "hl_lob_20261224T000000"
+
+    seg1_recs, seg2_recs = [], []
+    with gzip.open(ext_dir / "events.jsonl.gz", "rt") as fh:
+        for line in fh:
+            rec = json.loads(line)
+            if rec["received_at_ms"] < base_ms + 50_000:
+                seg1_recs.append(rec)
+            else:
+                seg2_recs.append(rec)
+    _write_gz(ext_seg1 / "events.jsonl.gz", seg1_recs)
+    _write_gz(ext_seg2 / "events.jsonl.gz", seg2_recs)
+    (ext_seg1 / "summary.json").write_text(json.dumps({
+        "coins": ["ETH", "ENA", "SUI", "AAVE"],
+        "duration_s": 50.0,
+        "compressed_bytes": (ext_seg1 / "events.jsonl.gz").stat().st_size,
+    }))
+    (ext_seg2 / "summary.json").write_text(json.dumps({
+        "coins": ["ETH", "ENA", "SUI", "AAVE"],
+        "duration_s": 50.0,
+        "compressed_bytes": (ext_seg2 / "events.jsonl.gz").stat().st_size,
+    }))
+
+    l_seg.mkdir(parents=True)
+    h_seg.mkdir(parents=True)
+    (l_seg / "events.jsonl.gz").write_bytes((lighter_dir / "events.jsonl.gz").read_bytes())
+    (l_seg / "summary.json").write_text((lighter_dir / "summary.json").read_text())
+    (h_seg / "events.jsonl.gz").write_bytes((hl_dir / "events.jsonl.gz").read_bytes())
+    (h_seg / "summary.json").write_text((hl_dir / "summary.json").read_text())
+
+    # 1. Explicit multi-dir call via analyze_segments(external_dirs=[...])
+    report = audit.analyze_segments(
+        external_dirs=[ext_seg1, ext_seg2],
+        lighter_dirs=[l_seg],
+        hl_dirs=[h_seg],
+        coin="ETH",
+        panel_coins=4,
+    )
+    assert report["channels"]["okx:bbo-tbt"]["count"] == 100
+    assert report["data_gate"]["passes_data_gate"] is True
+    assert report["data_gate"]["usable_pct"] >= 99.0
+    # Combined external daily bytes rate must pool (bytes1+bytes2) / (50+50), not double-count!
+    ext_bytes = (ext_seg1 / "events.jsonl.gz").stat().st_size + (ext_seg2 / "events.jsonl.gz").stat().st_size
+    ext_sources = [s for s in report["operations"]["sources"] if s["label"] == "external"]
+    assert len(ext_sources) == 1
+    assert ext_sources[0]["duration_s"] == pytest.approx(100.0)
+    assert ext_sources[0]["compressed_bytes_per_day"] == pytest.approx(ext_bytes * (86400.0 / 100.0))
+
+    # 2. CLI auto-discovery with --archive-root and --day
+    out_json = tmp_path / "day_audit.json"
+    rc = audit.main([
+        "--archive-root", str(archive),
+        "--day", "2026-12-24",
+        "--coin", "ETH",
+        "--panel-coins", "4",
+        "--output", str(out_json),
+    ])
+    assert rc == 0
+    cli_report = json.loads(out_json.read_text())
+    assert cli_report["channels"]["okx:bbo-tbt"]["count"] == 100
+    assert cli_report["data_gate"]["passes_data_gate"] is True
