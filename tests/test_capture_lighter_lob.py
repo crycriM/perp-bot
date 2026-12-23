@@ -99,10 +99,52 @@ def test_resolve_markets_covers_the_mid_band_extension():
     }
 
 
-def test_regular_close_reconnects_immediately_but_failure_backs_off():
-    assert _retry_schedule(failed=False, backoff=4) == (0, 1)
-    assert _retry_schedule(failed=True, backoff=4) == (4, 8)
-    assert _retry_schedule(failed=True, backoff=20) == (20, 20)
+def test_retry_requires_sustained_snapshot_and_jitters_even_at_cap(monkeypatch):
+    import random
+
+    monkeypatch.setattr(random, "uniform", lambda low, high: low)
+    assert _retry_schedule(False, 4, ready_s=30) == (0, 1)
+    assert _retry_schedule(False, 4, ready_s=29) == (2, 8)
+    assert _retry_schedule(True, 4, ready_s=30) == (0.5, 2)
+    assert _retry_schedule(True, 20, ready_s=0) == (10, 20)
+    monkeypatch.setattr(random, "uniform", lambda low, high: high)
+    assert _retry_schedule(True, 20, ready_s=0) == (20, 20)
+
+
+def test_rolling_limit_releases_only_expired_slots():
+    import capture_lighter_lob as lob
+
+    budget = lob._RollingLimit(90)
+    assert budget.acquire(0) == 0
+    assert all(budget.acquire(1) == 0 for _ in range(89))
+    assert budget.acquire(59) == 1
+    assert budget.acquire(60) == 0
+    assert budget.acquire(60) == 1
+
+
+def test_rejected_handshake_preserves_backoff_and_limits_across_markets(tmp_path, monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    import aiohttp
+    import capture_lighter_lob as lob
+
+    ws = MagicMock()
+    ws.__aenter__.return_value = ws
+    ws.send_str = AsyncMock()
+    ws.receive = AsyncMock(return_value=aiohttp.WSMessage(WSMsgType.CLOSE, 1000, "connection rejected"))
+    monkeypatch.setattr(aiohttp.ClientSession, "ws_connect", lambda *a, **k: ws)
+    monkeypatch.setattr(lob, "_disk_usage_pct", lambda *_: 25)
+    monkeypatch.setattr(lob, "MAX_CONNECTS_PER_MINUTE", 5, raising=False)
+    retries = []
+
+    def retry(failed, backoff, ready_s=0):
+        retries.append((failed, backoff))
+        return (0.001 if len(retries) < 6 else 1), backoff * 2
+
+    monkeypatch.setattr(lob, "_retry_schedule", retry)
+    asyncio.run(lob.capture({"BTC": 1, "ETH": 0}, 0.25, tmp_path / "out"))
+    assert retries == [(True, 1)] * 4 + [(True, 2)]
+    assert ws.send_str.await_count == 10
 
 
 def test_recognizes_application_and_websocket_pings():
