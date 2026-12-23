@@ -304,3 +304,64 @@ def test_clock_audit_overlap_only_restricts_window_to_shared_span(tmp_path):
     )
     assert ov_report["data_gate"]["passes_data_gate"] is True
     assert 45 <= ov_report["data_gate"]["total_seconds"] <= 55
+
+
+def test_clock_audit_fast_l2book_passes_and_legacy_fails_10s_gate(tmp_path):
+    base_ms = 1_700_000_000_000
+    duration_ms = 100_000
+
+    def _make_hl_dir(name: str, l2_interval_ms: int) -> Path:
+        d = tmp_path / name
+        events = []
+        for t in range(0, duration_ms, 200):
+            events.append({
+                "received_at_ms": base_ms + t + 50,
+                "channel": "bbo",
+                "data": {
+                    "coin": "ETH",
+                    "time": base_ms + t,
+                    "bbo": [{"px": "2000.0", "sz": "1.0"}, {"px": "2000.5", "sz": "1.0"}],
+                },
+            })
+        for t in range(0, duration_ms, l2_interval_ms):
+            events.append({
+                "received_at_ms": base_ms + t + 60,
+                "channel": "l2Book",
+                "data": {
+                    "coin": "ETH",
+                    "time": base_ms + t,
+                    "levels": [[{"px": "2000.0", "sz": "1.0"}], [{"px": "2000.5", "sz": "1.0"}]],
+                },
+            })
+        events.sort(key=lambda r: r["received_at_ms"])
+        _write_gz(d / "events.jsonl.gz", events)
+        (d / "summary.json").write_text(json.dumps({
+            "coins": ["ETH"],
+            "duration_s": duration_ms / 1000.0,
+            "compressed_bytes": (d / "events.jsonl.gz").stat().st_size,
+        }))
+        return d
+
+    fast_dir = _make_hl_dir("hl_fast", 540)
+    legacy_dir = _make_hl_dir("hl_legacy", 18_300)
+
+    fast_report = audit.analyze_segments(hl_dir=fast_dir, coin="ETH")
+    assert fast_report["data_gate"]["passes_data_gate"] is True
+    assert fast_report["data_gate"]["per_channel_usable_pct"]["hl:l2Book"] == pytest.approx(100.0)
+
+    legacy_report = audit.analyze_segments(hl_dir=legacy_dir, coin="ETH")
+    assert legacy_report["data_gate"]["passes_data_gate"] is False
+    assert legacy_report["data_gate"]["per_channel_usable_pct"]["hl:l2Book"] < 70.0
+
+    # Raising --hl-book-fresh-s above ~18.3 s allows legacy captures to pass via CLI
+    out_json = tmp_path / "legacy_relaxed.json"
+    rc = audit.main([
+        "--hl-dir", str(legacy_dir),
+        "--coin", "ETH",
+        "--hl-book-fresh-s", "20.0",
+        "--output", str(out_json),
+    ])
+    assert rc == 0
+    relaxed = json.loads(out_json.read_text())
+    assert relaxed["data_gate"]["required_freshness_s"]["hl:l2Book"] == pytest.approx(20.0)
+    assert relaxed["data_gate"]["passes_data_gate"] is True

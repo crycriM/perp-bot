@@ -15,11 +15,45 @@ from capture_hl_lob import _count_message, subscription_messages
 
 
 def test_capture_subscribes_to_books_bbo_and_trades_for_each_coin():
-    # l2Book alone is throttled to ~5.5 s by the venue; bbo is the block-cadence touch.
-    assert subscription_messages(["VVV", "ENA"]) == [
-        {"method": "subscribe", "subscription": {"type": channel, "coin": coin}}
-        for coin in ("VVV", "ENA") for channel in ("l2Book", "bbo", "trades")
+    # Default l2Book is throttled to ~18.3 s (20 lvl); fast l2Book is ~540 ms (5 lvl); bbo is ~200 ms L1.
+    expected = []
+    for coin in ("VVV", "ENA"):
+        expected.extend([
+            {"method": "subscribe", "subscription": {"type": "l2Book", "coin": coin, "fast": True}},
+            {"method": "subscribe", "subscription": {"type": "l2Book", "coin": coin}},
+            {"method": "subscribe", "subscription": {"type": "bbo", "coin": coin}},
+            {"method": "subscribe", "subscription": {"type": "trades", "coin": coin}},
+        ])
+    assert subscription_messages(["VVV", "ENA"]) == expected
+
+
+def test_capture_fast_book_only_skips_full_l2book():
+    assert subscription_messages(["ETH", "xyz:GOLD"], include_full_book=False) == [
+        {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "ETH", "fast": True}},
+        {"method": "subscribe", "subscription": {"type": "bbo", "coin": "ETH"}},
+        {"method": "subscribe", "subscription": {"type": "trades", "coin": "ETH"}},
+        {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "xyz:GOLD", "fast": True}},
+        {"method": "subscribe", "subscription": {"type": "bbo", "coin": "xyz:GOLD"}},
+        {"method": "subscribe", "subscription": {"type": "trades", "coin": "xyz:GOLD"}},
     ]
+
+
+def test_capture_cli_fast_book_only_flag(monkeypatch, tmp_path):
+    captured_kwargs = []
+
+    async def _fake_capture(coins, duration, output_dir, **kwargs):
+        captured_kwargs.append(kwargs)
+        return {"passed": True}
+
+    monkeypatch.setattr(capture_hl_lob, "capture", _fake_capture)
+    monkeypatch.setattr(sys, "argv", ["capture_hl_lob.py", "ETH", "--duration", "5", "--output", str(tmp_path / "a")])
+    assert capture_hl_lob.main() == 0
+    monkeypatch.setattr(
+        sys, "argv", ["capture_hl_lob.py", "ETH", "--duration", "5", "--fast-book-only", "--output", str(tmp_path / "b")]
+    )
+    assert capture_hl_lob.main() == 0
+    assert captured_kwargs[0]["include_full_book"] is True
+    assert captured_kwargs[1]["include_full_book"] is False
 
 
 def test_capture_counts_bbo_messages_per_coin():
@@ -114,9 +148,11 @@ def test_normalize_coin_preserves_lowercase_hip3_dex_prefix():
     assert capture_hl_lob._normalize_coin("eth") == "ETH"
     assert capture_hl_lob._normalize_coin("xyz:gold") == "xyz:GOLD"
     assert capture_hl_lob._normalize_coin("XYZ:Xyz100") == "xyz:XYZ100"
-    assert subscription_messages(["ETH", "xyz:GOLD"])[-3:] == [
-        {"method": "subscribe", "subscription": {"type": ch, "coin": "xyz:GOLD"}}
-        for ch in ("l2Book", "bbo", "trades")
+    assert subscription_messages(["ETH", "xyz:GOLD"])[-4:] == [
+        {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "xyz:GOLD", "fast": True}},
+        {"method": "subscribe", "subscription": {"type": "l2Book", "coin": "xyz:GOLD"}},
+        {"method": "subscribe", "subscription": {"type": "bbo", "coin": "xyz:GOLD"}},
+        {"method": "subscribe", "subscription": {"type": "trades", "coin": "xyz:GOLD"}},
     ]
     counts = {"xyz:GOLD": {"books": 0, "bbos": 0, "trades": 0}}
     _count_message(counts, {"channel": "l2Book", "data": {"coin": "xyz:GOLD"}})
