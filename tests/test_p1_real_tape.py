@@ -344,6 +344,14 @@ def test_discovery_metadata_okx_ctval_clock_bounds_and_funding(tmp_path):
     assert lob.discovery_full_spread_5k_bps > 0.0
     assert lob.inferred_price_tick == pytest.approx(0.01)
 
+    cfg = build_p1_pair_config("hl", "ETH", median_mid=2000.0, base_half_spread_bps=2.5)
+    # RiskConfig.max_drawdown_pct is in percent (1.0 == 1% daily stop, NOT 0.01 == 0.01%).
+    assert cfg.risk.max_drawdown_pct == pytest.approx(1.0)
+    assert cfg.maker_fee_bps == pytest.approx(1.5)
+    assert cfg.taker_fee_bps == pytest.approx(4.5)
+    assert cfg.quote_size == pytest.approx(100.0 / 2000.0)
+    assert cfg.caps.max_position == pytest.approx(5.0 * (100.0 / 2000.0))
+
 
 def test_extract_day_dataset_causal_no_lookahead_and_fx_fallback(tmp_path):
     arch_a = tmp_path / "a"
