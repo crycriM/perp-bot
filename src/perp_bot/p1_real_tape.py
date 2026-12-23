@@ -1232,7 +1232,7 @@ def build_p1_pair_config(
         close_slippage_bps=2.0,
         price_tick=price_tick,
         caps=Caps(max_position=max_pos, critical_position=2.0 * max_pos),
-        risk=RiskConfig(max_drawdown_pct=0.01),
+        risk=RiskConfig(max_drawdown_pct=1.0),
     )
 
 
