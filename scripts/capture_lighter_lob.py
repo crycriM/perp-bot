@@ -23,9 +23,11 @@ import argparse
 import asyncio
 import gzip
 import json
+import random
 import shutil
 import signal
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,6 +47,8 @@ DEFAULT_SYMBOLS = {
 }
 PING_INTERVAL_S = 30
 SOCKETS_PER_MARKET = 2
+MAX_CONNECTS_PER_MINUTE = 90  # Two subscriptions each, leaving 20 of 200 public messages.
+STABLE_SNAPSHOT_S = 30
 PROCESSING_QUEUE_SIZE = 10_000
 MAX_BOOK_GAP_S = 5.0
 BOOK_COVERAGE_SCHEMA = {"version": 1, "max_gap_s": MAX_BOOK_GAP_S}
@@ -69,9 +73,30 @@ def resolve_markets(symbols: tuple[str, ...]) -> dict[str, int]:
     return DEFAULT_SYMBOLS
 
 
-def _retry_schedule(failed: bool, backoff: float) -> tuple[float, float]:
-    """Reconnect normal closes now; back off only after failures."""
-    return (backoff, min(backoff * 2, 20)) if failed else (0, 1)
+class _RollingLimit:
+    """One event loop shares this budget across all markets and replicas."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.times: deque[float] = deque()
+
+    def acquire(self, now: float) -> float:
+        """Take a slot immediately or return seconds until the next opening."""
+        while self.times and self.times[0] + 60 <= now:
+            self.times.popleft()
+        if len(self.times) >= self.limit:
+            return self.times[0] + 60 - now
+        self.times.append(now)
+        return 0
+
+
+def _retry_schedule(failed: bool, backoff: float, ready_s: float) -> tuple[float, float]:
+    """Only a sustained snapshot-ready session clears the failure streak."""
+    if ready_s >= STABLE_SNAPSHOT_S:
+        if not failed:
+            return 0, 1
+        backoff = 1
+    return random.uniform(backoff / 2, backoff), min(backoff * 2, 20)
 
 
 def _ping_kind(message_type: aiohttp.WSMsgType, payload: Optional[dict]) -> Optional[str]:
@@ -407,7 +432,7 @@ async def capture(
             for coin in markets
         }
         muxes = {coin: MarketMux(coin, book_depth=depths_by_coin[coin]) for coin in markets}
-        ready_sockets = {coin: set() for coin in markets}
+        ready_sockets = {coin: {} for coin in markets}
         ever_ready = {coin: False for coin in markets}
         gap_started_ms = {coin: None for coin in markets}
         last_book_ms: dict[str, Optional[int]] = {coin: None for coin in markets}
@@ -539,7 +564,7 @@ async def capture(
                         if socket_id in ready_sockets[coin]:
                             return
                         recovering = ever_ready[coin] and not ready_sockets[coin]
-                        ready_sockets[coin].add(socket_id)
+                        ready_sockets[coin][socket_id] = loop.time()
                         ever_ready[coin] = True
                         connection_stats[coin]["snapshots_ready"] += 1
                         log_connection(coin, "snapshot_ready", socket_id)
@@ -551,7 +576,7 @@ async def capture(
                             task.add_done_callback(backfill_tasks.discard)
 
                     def mark_unready(coin: str, socket_id: int) -> None:
-                        ready_sockets[coin].discard(socket_id)
+                        ready_sockets[coin].pop(socket_id, None)
                         if (ever_ready[coin] and not ready_sockets[coin]
                                 and gap_started_ms[coin] is None and loop.time() < deadline
                                 and not stopped_by_disk_breaker):
@@ -634,7 +659,8 @@ async def capture(
                                         reason = f"{reason} {ws.exception()}".strip()
                                     return {"reason": message.type.name, "close_code": code,
                                             "close_reason": reason,
-                                            "failed": message.type == aiohttp.WSMsgType.ERROR}
+                                            "failed": (message.type == aiohttp.WSMsgType.ERROR
+                                                       or "connection rejected" in reason.casefold())}
                                 kind = _ping_kind(message.type, None)
                                 if kind:
                                     stats["pings_received"] += 1
@@ -721,14 +747,21 @@ async def capture(
                                     task.cancel()
                             await asyncio.gather(*tasks, return_exceptions=True)
 
+                    attempts = _RollingLimit(MAX_CONNECTS_PER_MINUTE)
+                    subscriptions = _RollingLimit(2 * MAX_CONNECTS_PER_MINUTE)
+
+                    async def await_slot(budget: _RollingLimit) -> bool:
+                        while loop.time() < deadline and not stopped_by_disk_breaker:
+                            delay = 0.05 if fault_active.is_set() else budget.acquire(loop.time())
+                            if not delay:
+                                return True
+                            await asyncio.sleep(min(delay, 1, deadline - loop.time()))
+                        return False
+
                     async def capture_socket(coin: str, market_id: int, socket_id: int) -> None:
                         nonlocal connections
                         backoff = 1.0
-                        while loop.time() < deadline and not stopped_by_disk_breaker:
-                            while fault_active.is_set() and loop.time() < deadline and not stopped_by_disk_breaker:
-                                await asyncio.sleep(min(.05, deadline - loop.time()))
-                            if loop.time() >= deadline or stopped_by_disk_breaker:
-                                return
+                        while await await_slot(attempts):
                             connected_at = None
                             close = {"reason": "context_exit", "close_code": None,
                                      "close_reason": "", "failed": False}
@@ -741,9 +774,11 @@ async def capture(
                                     conn_id = connections
                                     connection_stats[coin]["connections"] += 1
                                     connected_at = loop.time()
-                                    backoff = 1.0
                                     log_connection(coin, "connected", socket_id, connection_id=conn_id)
                                     for kind in ("order_book", "trade"):
+                                        # Slow handshakes can bunch sends across the attempt window.
+                                        if not await await_slot(subscriptions):
+                                            return
                                         await ws.send_str(
                                             json.dumps({"type": "subscribe", "channel": f"{kind}/{market_id}"})
                                         )
@@ -758,6 +793,8 @@ async def capture(
                                 connection_stats[coin]["errors"] += 1
                                 log_connection(coin, "error", socket_id, error=error)
                             finally:
+                                ready_at = ready_sockets[coin].get(socket_id)
+                                ready_s = loop.time() - ready_at if ready_at is not None else 0
                                 mark_unready(coin, socket_id)
                                 if connected_at is not None:
                                     connection_stats[coin]["closes"] += 1
@@ -769,9 +806,10 @@ async def capture(
                                     )
                             if stopped_by_disk_breaker:
                                 return
-                            delay, backoff = _retry_schedule(failed, backoff)
-                            if delay and loop.time() < deadline:
-                                await asyncio.sleep(min(delay, deadline - loop.time()))
+                            delay, backoff = _retry_schedule(failed, backoff, ready_s)
+                            retry_at = loop.time() + delay
+                            while loop.time() < min(retry_at, deadline) and not stopped_by_disk_breaker:
+                                await asyncio.sleep(min(1, retry_at - loop.time(), deadline - loop.time()))
 
                     async def inject_fault() -> None:
                         nonlocal fault_triggered

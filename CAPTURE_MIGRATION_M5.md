@@ -96,6 +96,14 @@ done
 - Watch the next hourly runs and a full UTC rollover plus subsequent pull. Require four healthy new segments, expected symbol coverage, funding status, no unexplained gaps, matching archived files, no growing backlog and adequate disk runway. Check `~/.local/state/*-offload.log`, unit journals and segment logs. Alert on stale feeds even if services report active.
 - Keep gw2 disabled and its files intact through two successful daily cycles. Only after reconciliation and separate cleanup approval remove obsolete source copies and retire the four old units. Update installation comments and operational references to m5 (`scripts/*.service`, `scripts/offload_*.sh`, `scripts/p1_preflight.py`, `scripts/capture_external_leaders.py`).
 
+## Lighter reconnect controls — 23 December
+
+Implemented locally. M5 deployment and live verification remain pending.
+
+- Keep two sockets per market. Each capture process shares rolling 60-second limits of 90 handshake attempts and 180 subscription sends across all sockets. Other processes sharing the IP, heartbeats and previous segment budgets are outside these counters.
+- Treat explicit connection rejections as failures even on close code 1000. Retry failures and short sessions with equal jitter and exponential backoff capped at 20 seconds. Reset after 30 seconds of snapshot readiness. Healthy routine closes can reconnect immediately within budget.
+- After rollout, check `connections.jsonl` for repeated rejections, HTTP 429s, time to regain both snapshots per market and genuine gaps. Verify trade backfill coverage separately. A saturated budget can delay recovery until slots expire.
+
 ## Rollback
 
 Before stopping gw2, stop m5 and restore the saved cron configuration if validation fails. After switching, pause pulls and wait for locks. If only offload failed, keep m5 capturing, fix the pull and retry while monitoring disk. For capture failure, restart and enable gw2, verify fresh events, then stop and disable m5. Record a new handover boundary. Before restoring gw2 pulls with an explicit `info-gw2` host, move already-archived gw2 `DONE` segments aside on info-gw2 (otherwise `offload_*.sh` will re-pull and delete those retained backup copies). Preserve and separately reconcile the m5 tail and partial transfers. Never run both archive sources concurrently.
