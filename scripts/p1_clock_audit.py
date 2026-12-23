@@ -114,29 +114,40 @@ def _iter_jsonl_gz(path: Path, *, needle: Optional[str] = None):
 def _load_external_obs(seg_dir: Path, coin: str) -> list[_Obs]:
     obs: list[_Obs] = []
     coin_up = coin.upper()
-    for rec in _iter_jsonl_gz(seg_dir / "events.jsonl.gz"):
-        sym = str(rec.get("symbol") or "").upper()
-        if sym != coin_up and sym != "USDCUSDT":
-            continue
-        data = rec.get("data") or {}
-        channel = str(rec.get("channel") or "")
-        mid = _mid_from_ext_book(data) if channel in ("bbo-tbt", "books5", "bookTicker", "depth5") else None
-        raw_vts = rec.get("venue_ts_ms")
-        obs.append(
-            _Obs(
-                venue=str(rec.get("venue") or "unknown"),
-                channel=channel,
-                symbol=sym,
-                rx_ms=int(rec["received_at_ms"]),
-                venue_ts_ms=int(raw_vts) if raw_vts is not None else None,
-                venue_ts_estimated=bool(data.get("venue_ts_estimated", False)),
-                rx_mono_ns=int(rec["received_mono_ns"]) if rec.get("received_mono_ns") is not None else None,
-                decode_ready_mono_ns=(
-                    int(rec["decode_ready_mono_ns"]) if rec.get("decode_ready_mono_ns") is not None else None
-                ),
-                mid=mid,
+    coin_lo = coin.lower()
+    events_path = seg_dir / "events.jsonl.gz"
+    if not events_path.exists():
+        return obs
+    with gzip.open(events_path, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if coin_up not in line and coin_lo not in line and "USDCUSDT" not in line:
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            sym = str(rec.get("symbol") or "").upper()
+            if sym != coin_up and sym != "USDCUSDT":
+                continue
+            data = rec.get("data") or {}
+            channel = str(rec.get("channel") or "")
+            mid = _mid_from_ext_book(data) if channel in ("bbo-tbt", "books5", "bookTicker", "depth5") else None
+            raw_vts = rec.get("venue_ts_ms")
+            obs.append(
+                _Obs(
+                    venue=str(rec.get("venue") or "unknown"),
+                    channel=channel,
+                    symbol=sym,
+                    rx_ms=int(rec["received_at_ms"]),
+                    venue_ts_ms=int(raw_vts) if raw_vts is not None else None,
+                    venue_ts_estimated=bool(data.get("venue_ts_estimated", False)),
+                    rx_mono_ns=int(rec["received_mono_ns"]) if rec.get("received_mono_ns") is not None else None,
+                    decode_ready_mono_ns=(
+                        int(rec["decode_ready_mono_ns"]) if rec.get("decode_ready_mono_ns") is not None else None
+                    ),
+                    mid=mid,
+                )
             )
-        )
     return obs
 
 
@@ -365,11 +376,63 @@ def _channel_fresh_mask(rx_times_sorted: list[int], eval_times_ms: list[int], ma
     return mask
 
 
+def _merge_ops_meta(parts: list[dict[str, Any]], label: str) -> dict[str, Any]:
+    return {
+        "label": label,
+        "segments": len(parts),
+        "reconnects": sum(p["reconnects"] for p in parts),
+        "gaps": sum(p["gaps"] for p in parts),
+        "dropped_records": sum(p["dropped_records"] for p in parts),
+        "compressed_bytes": sum(p["compressed_bytes"] for p in parts),
+        "duration_s": sum(p["duration_s"] for p in parts),
+        "measured_coins": max((p["measured_coins"] for p in parts), default=1),
+    }
+
+
+def discover_archive_day_dirs(
+    archive_root: Path,
+    utc_day: str,
+) -> tuple[list[Path], list[Path], list[Path]]:
+    """Discover sorted external, Lighter, and HL segment dirs for one UTC day."""
+    compact = utc_day.replace("-", "").strip()
+    if len(compact) != 8 or not compact.isdigit():
+        raise ValueError(f"Expected YYYYMMDD or YYYY-MM-DD, got {utc_day!r}")
+
+    def _find(sub: str, prefix: str) -> list[Path]:
+        root = archive_root / sub
+        if not root.exists():
+            return []
+        return sorted(
+            p for p in root.glob(f"{prefix}_{compact}T*")
+            if p.is_dir() and (p / "events.jsonl.gz").exists()
+        )
+
+    return (
+        _find("external_leaders", "ext_leaders"),
+        _find("lighter_lob", "lighter_lob"),
+        _find("hl_lob", "hl_lob"),
+    )
+
+
+def _normalize_dirs(single: Optional[Path], multi: Optional[list[Path]]) -> list[Path]:
+    dirs: list[Path] = []
+    if single is not None:
+        dirs.append(single)
+    if multi:
+        for d in multi:
+            if d not in dirs:
+                dirs.append(d)
+    return dirs
+
+
 def analyze_segments(
     *,
     external_dir: Optional[Path] = None,
     lighter_dir: Optional[Path] = None,
     hl_dir: Optional[Path] = None,
+    external_dirs: Optional[list[Path]] = None,
+    lighter_dirs: Optional[list[Path]] = None,
+    hl_dirs: Optional[list[Path]] = None,
     coin: str = "ETH",
     l1_fresh_s: float = 2.0,
     target_book_fresh_s: float = 5.0,
@@ -380,28 +443,44 @@ def analyze_segments(
     overlap_only: bool = False,
 ) -> dict[str, Any]:
     coin = coin.upper()
+    ext_list = _normalize_dirs(external_dir, external_dirs)
+    lighter_list = _normalize_dirs(lighter_dir, lighter_dirs)
+    hl_list = _normalize_dirs(hl_dir, hl_dirs)
+
     all_obs: list[_Obs] = []
     source_obs_ranges: list[tuple[int, int]] = []
     ops_parts: list[dict[str, Any]] = []
 
-    if external_dir is not None:
-        ext_obs = _load_external_obs(external_dir, coin)
+    if ext_list:
+        ext_obs: list[_Obs] = []
+        ext_ops: list[dict[str, Any]] = []
+        for d in ext_list:
+            ext_obs.extend(_load_external_obs(d, coin))
+            ext_ops.append(_load_ops_meta(d, "external"))
         all_obs.extend(ext_obs)
         if ext_obs:
             source_obs_ranges.append((min(o.rx_ms for o in ext_obs), max(o.rx_ms for o in ext_obs)))
-        ops_parts.append(_load_ops_meta(external_dir, "external"))
-    if lighter_dir is not None:
-        l_obs = _load_venue_lob_obs(lighter_dir, "lighter", coin)
+        ops_parts.append(_merge_ops_meta(ext_ops, "external"))
+    if lighter_list:
+        l_obs: list[_Obs] = []
+        l_ops: list[dict[str, Any]] = []
+        for d in lighter_list:
+            l_obs.extend(_load_venue_lob_obs(d, "lighter", coin))
+            l_ops.append(_load_ops_meta(d, "lighter"))
         all_obs.extend(l_obs)
         if l_obs:
             source_obs_ranges.append((min(o.rx_ms for o in l_obs), max(o.rx_ms for o in l_obs)))
-        ops_parts.append(_load_ops_meta(lighter_dir, "lighter"))
-    if hl_dir is not None:
-        h_obs = _load_venue_lob_obs(hl_dir, "hl", coin)
+        ops_parts.append(_merge_ops_meta(l_ops, "lighter"))
+    if hl_list:
+        h_obs: list[_Obs] = []
+        h_ops: list[dict[str, Any]] = []
+        for d in hl_list:
+            h_obs.extend(_load_venue_lob_obs(d, "hl", coin))
+            h_ops.append(_load_ops_meta(d, "hl"))
         all_obs.extend(h_obs)
         if h_obs:
             source_obs_ranges.append((min(o.rx_ms for o in h_obs), max(o.rx_ms for o in h_obs)))
-        ops_parts.append(_load_ops_meta(hl_dir, "hl"))
+        ops_parts.append(_merge_ops_meta(h_ops, "hl"))
 
     ov_window_ms: Optional[tuple[int, int]] = None
     if overlap_only and len(source_obs_ranges) >= 2:
@@ -426,13 +505,13 @@ def analyze_segments(
 
     # Build required channel freshness spec from present dirs/channels.
     required_freshness_ms: dict[str, int] = {}
-    if external_dir is not None:
+    if ext_list:
         for key in ("okx:bbo-tbt", "binance_usdm:bookTicker"):
             if key in grouped:
                 required_freshness_ms[key] = int(l1_fresh_s * 1000)
-    if lighter_dir is not None:
+    if lighter_list:
         required_freshness_ms["lighter:l2Book"] = int(target_book_fresh_s * 1000)
-    if hl_dir is not None:
+    if hl_list:
         if "hl:bbo" in grouped:
             required_freshness_ms["hl:bbo"] = int(l1_fresh_s * 1000)
         required_freshness_ms["hl:l2Book"] = int(hl_book_fresh_s * 1000)
@@ -511,9 +590,11 @@ def analyze_segments(
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--external-dir", type=Path, default=None)
-    parser.add_argument("--lighter-dir", type=Path, default=None)
-    parser.add_argument("--hl-dir", type=Path, default=None)
+    parser.add_argument("--external-dir", type=Path, action="append", default=None)
+    parser.add_argument("--lighter-dir", type=Path, action="append", default=None)
+    parser.add_argument("--hl-dir", type=Path, action="append", default=None)
+    parser.add_argument("--archive-root", type=Path, default=None)
+    parser.add_argument("--day", default=None, help="UTC day (YYYYMMDD or YYYY-MM-DD) for --archive-root discovery")
     parser.add_argument("--coin", default="ETH")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--l1-fresh-s", type=float, default=2.0)
@@ -526,17 +607,32 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument("--bucket-ms", type=int, default=100)
     parser.add_argument("--min-usable-pct", type=float, default=99.0)
-    parser.add_argument("--panel-coins", type=int, default=3)
+    parser.add_argument("--panel-coins", type=int, default=4)
     parser.add_argument("--overlap-only", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.external_dir is None and args.lighter_dir is None and args.hl_dir is None:
-        parser.error("Provide at least one of --external-dir, --lighter-dir, or --hl-dir")
+    ext_dirs: list[Path] = list(args.external_dir or [])
+    lighter_dirs: list[Path] = list(args.lighter_dir or [])
+    hl_dirs: list[Path] = list(args.hl_dir or [])
+
+    if args.archive_root is not None:
+        if not args.day:
+            parser.error("--archive-root requires --day YYYYMMDD")
+        d_ext, d_l, d_h = discover_archive_day_dirs(args.archive_root, args.day)
+        if not ext_dirs:
+            ext_dirs = d_ext
+        if not lighter_dirs:
+            lighter_dirs = d_l
+        if not hl_dirs:
+            hl_dirs = d_h
+
+    if not ext_dirs and not lighter_dirs and not hl_dirs:
+        parser.error("Provide at least one of --external-dir, --lighter-dir, --hl-dir, or --archive-root + --day")
 
     report = analyze_segments(
-        external_dir=args.external_dir,
-        lighter_dir=args.lighter_dir,
-        hl_dir=args.hl_dir,
+        external_dirs=ext_dirs or None,
+        lighter_dirs=lighter_dirs or None,
+        hl_dirs=hl_dirs or None,
         coin=args.coin,
         l1_fresh_s=args.l1_fresh_s,
         target_book_fresh_s=args.target_book_fresh_s,
