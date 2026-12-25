@@ -438,3 +438,83 @@ def test_clock_audit_stitches_multiple_external_segments_and_day_discovery(tmp_p
     cli_report = json.loads(out_json.read_text())
     assert cli_report["channels"]["okx:bbo-tbt"]["count"] == 100
     assert cli_report["data_gate"]["passes_data_gate"] is True
+
+
+def test_clock_audit_change_only_midcap_liveness_passes_when_book_heartbeat_fresh(tmp_path):
+    """Quiet change-only hl:bbo (>2s) and okx:bbo-tbt (>2s, <=5s) pass when hl:l2Book/okx:books5 stay live,
+    while a genuine joint outage still fails the data gate."""
+    base_ms = 1_700_000_000_000
+    ext_dir = tmp_path / "ext"
+    hl_dir = tmp_path / "hl"
+    ext_events = []
+    hl_events = []
+    for s in range(100):
+        t_ms = base_ms + s * 1000
+        # Binance always 1s
+        ext_events.append({
+            "venue": "binance_usdm",
+            "channel": "bookTicker",
+            "symbol": "AAVE",
+            "venue_ts_ms": t_ms,
+            "received_at_ms": t_ms + 30,
+            "data": {"bids": [[100.0, 5.0]], "asks": [[100.1, 5.0]]},
+        })
+        # OKX bbo-tbt changes every 4s (quiet mid-cap), okx:books5 ticks every 1s
+        if s % 4 == 0:
+            ext_events.append({
+                "venue": "okx",
+                "channel": "bbo-tbt",
+                "symbol": "AAVE",
+                "venue_ts_ms": t_ms,
+                "received_at_ms": t_ms + 30,
+                "data": {"bids": [[100.0, 5.0]], "asks": [[100.1, 5.0]]},
+            })
+        ext_events.append({
+            "venue": "okx",
+            "channel": "books5",
+            "symbol": "AAVE",
+            "venue_ts_ms": t_ms,
+            "received_at_ms": t_ms + 35,
+            "data": {"bids": [[100.0, 5.0]], "asks": [[100.1, 5.0]]},
+        })
+        # HL bbo changes only every 5s (quiet mid-cap), while hl:l2Book heartbeats every 1s
+        if s % 5 == 0:
+            hl_events.append({
+                "received_at_ms": t_ms + 150,
+                "channel": "bbo",
+                "data": {
+                    "coin": "AAVE",
+                    "time": t_ms,
+                    "bbo": [{"px": "100.0", "sz": "2.0"}, {"px": "100.1", "sz": "2.0"}],
+                },
+            })
+        hl_events.append({
+            "received_at_ms": t_ms + 160,
+            "channel": "l2Book",
+            "data": {
+                "coin": "AAVE",
+                "time": t_ms,
+                "levels": [[{"px": "100.0", "sz": "2.0"}], [{"px": "100.1", "sz": "2.0"}]],
+            },
+        })
+
+    _write_gz(ext_dir / "events.jsonl.gz", ext_events)
+    (ext_dir / "summary.json").write_text(json.dumps({"coins": ["AAVE"], "duration_s": 100}))
+    _write_gz(hl_dir / "events.jsonl.gz", hl_events)
+    (hl_dir / "summary.json").write_text(json.dumps({"coins": ["AAVE"], "duration_s": 100}))
+
+    report = audit.analyze_segments(
+        external_dir=ext_dir,
+        hl_dir=hl_dir,
+        coin="AAVE",
+        l1_fresh_s=2.0,
+        target_book_fresh_s=5.0,
+        hl_book_fresh_s=25.0,
+    )
+    gate = report["data_gate"]
+    assert gate["passes_data_gate"] is True
+    assert gate["usable_pct"] >= 99.0
+    # Raw change-only hl:bbo cadence is still transparently reported (< 70%)
+    assert gate["per_channel_usable_pct"]["hl:bbo"] < 70.0
+    assert gate["per_channel_usable_pct"]["hl:bbo_liveness"] >= 99.0
+    assert gate["per_channel_usable_pct"]["okx:liveness"] >= 99.0
