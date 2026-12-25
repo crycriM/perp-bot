@@ -449,3 +449,108 @@ def test_p1_pipeline_and_cli_end_to_end_and_holdout_refusal(tmp_path):
             "--arms", "A,D",
             "--output-dir", str(tmp_path / "blocked"),
         ])
+
+
+def test_extract_retain_lob_false_and_change_only_midcap_liveness(tmp_path):
+    """retain_lob=False drops books/trades while preserving features; quiet change-only hl:bbo/okx:bbo-tbt
+    stay usable when hl:l2Book/okx:books5 heartbeats remain fresh."""
+    from perp_bot.p1_real_tape import (
+        _interpolate_threshold_for_uptime,
+        _quantile_threshold_grid,
+    )
+    from perp_bot.p1_arms import ExternalSignalPoint
+
+    compact = "20261224"
+    t0_s = _day_epoch_s("2026-12-24")
+    t0_ms = t0_s * 1000
+    ext_recs = []
+    hl_recs = []
+    for s in range(60):
+        v_ms = t0_ms + s * 1000
+        ext_recs.append({
+            "venue": "binance_usdm",
+            "channel": "bookTicker",
+            "symbol": "AAVE",
+            "venue_ts_ms": v_ms,
+            "received_at_ms": v_ms + 20,
+            "data": {"bids": [[100.0, 5.0]], "asks": [[100.1, 5.0]]},
+        })
+        ext_recs.append({
+            "venue": "binance_spot",
+            "channel": "bookTicker",
+            "symbol": "USDCUSDT",
+            "venue_ts_ms": v_ms,
+            "received_at_ms": v_ms + 20,
+            "data": {"bids": [[1.0, 50000.0]], "asks": [[1.0001, 50000.0]]},
+        })
+        # OKX bbo-tbt only every 4s, okx:books5 every 1s
+        if s % 4 == 0:
+            ext_recs.append({
+                "venue": "okx",
+                "channel": "bbo-tbt",
+                "symbol": "AAVE",
+                "venue_ts_ms": v_ms,
+                "received_at_ms": v_ms + 25,
+                "data": {"bids": [[100.0, 5.0]], "asks": [[100.1, 5.0]]},
+            })
+        ext_recs.append({
+            "venue": "okx",
+            "channel": "books5",
+            "symbol": "AAVE",
+            "venue_ts_ms": v_ms,
+            "received_at_ms": v_ms + 30,
+            "data": {"bids": [[100.0, 5.0]], "asks": [[100.1, 5.0]]},
+        })
+        # HL bbo only every 5s, hl:l2Book heartbeats every 1s
+        if s % 5 == 0:
+            hl_recs.append({
+                "received_at_ms": v_ms + 100,
+                "channel": "bbo",
+                "data": {
+                    "coin": "AAVE",
+                    "time": v_ms,
+                    "bbo": [{"px": "100.0", "sz": "2.0"}, {"px": "100.1", "sz": "2.0"}],
+                },
+            })
+        hl_recs.append({
+            "received_at_ms": v_ms + 110,
+            "channel": "l2Book",
+            "data": {
+                "coin": "AAVE",
+                "time": v_ms,
+                "levels": [[{"px": "100.0", "sz": "2.0"}], [{"px": "100.1", "sz": "2.0"}]],
+            },
+        })
+
+    _write_gz(tmp_path / "external_leaders" / f"ext_leaders_{compact}T000000" / "events.jsonl.gz", ext_recs)
+    _write_gz(tmp_path / "hl_lob" / f"hl_lob_{compact}T000000" / "events.jsonl.gz", hl_recs)
+
+    segs = discover_day_segments(tmp_path, "2026-12-24", "hl", "AAVE")
+    ds = extract_day_dataset(segs, base_half_spread_bps=2.5, retain_lob=False)
+    assert ds.books == ()
+    assert ds.trades == ()
+    assert len(ds.grid_ts) >= 55
+    assert ds.usable_pct >= 95.0
+    assert sum(ds.external_healthy) >= 55
+
+    # Quantile grid + monotone interpolation unit check
+    sigs = [
+        ExternalSignalPoint(
+            rx_ts=float(i),
+            predicted_total_bp=0.0,
+            bid_score_bp=float(i) / 10.0,
+            ask_score_bp=float(i) / 10.0,
+            bid_remaining_edge_bp=0.0,
+            ask_remaining_edge_bp=0.0,
+            external_healthy=True,
+        )
+        for i in range(100)
+    ]
+    grid = _quantile_threshold_grid([sigs], is_local=False, target_uptime=0.10)
+    assert 3 <= len(grid) <= 7
+    assert grid == tuple(sorted(grid))
+    # Empirical 90th percentile of 0.0..9.9 is ~8.9 -> must lie inside the bracket
+    assert grid[0] <= 8.9 <= grid[-1]
+
+    th = _interpolate_threshold_for_uptime([(1.0, 0.25), (3.0, 0.15), (5.0, 0.05)], target_uptime=0.10)
+    assert th == pytest.approx(4.0)
