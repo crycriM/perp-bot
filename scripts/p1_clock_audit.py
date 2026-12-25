@@ -33,31 +33,31 @@ class _Obs:
     mid: Optional[float]
 
 
-def _percentile(values: list[float], pct: float) -> Optional[float]:
-    if not values:
+def _percentile_sorted(sorted_vals: list[float], pct: float) -> Optional[float]:
+    if not sorted_vals:
         return None
-    s = sorted(values)
-    if len(s) == 1:
-        return float(s[0])
-    pos = (pct / 100.0) * (len(s) - 1)
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (pct / 100.0) * (len(sorted_vals) - 1)
     lo = math.floor(pos)
     hi = math.ceil(pos)
     if lo == hi:
-        return float(s[lo])
+        return float(sorted_vals[lo])
     frac = pos - lo
-    return float(s[lo] + frac * (s[hi] - s[lo]))
+    return float(sorted_vals[lo] + frac * (sorted_vals[hi] - sorted_vals[lo]))
 
 
 def _stats(values: list[float]) -> Optional[dict[str, float]]:
     if not values:
         return None
+    s = sorted(values)
     return {
-        "count": len(values),
-        "p50": _percentile(values, 50.0),
-        "p95": _percentile(values, 95.0),
-        "p99": _percentile(values, 99.0),
-        "min": float(min(values)),
-        "max": float(max(values)),
+        "count": len(s),
+        "p50": _percentile_sorted(s, 50.0),
+        "p95": _percentile_sorted(s, 95.0),
+        "p99": _percentile_sorted(s, 99.0),
+        "min": float(s[0]),
+        "max": float(s[-1]),
     }
 
 
@@ -376,6 +376,13 @@ def _channel_fresh_mask(rx_times_sorted: list[int], eval_times_ms: list[int], ma
     return mask
 
 
+def _channel_seen_mask(rx_times_sorted: list[int], eval_times_ms: list[int]) -> list[bool]:
+    if not rx_times_sorted:
+        return [False] * len(eval_times_ms)
+    first_rx = rx_times_sorted[0]
+    return [t_ms >= first_rx for t_ms in eval_times_ms]
+
+
 def _merge_ops_meta(parts: list[dict[str, Any]], label: str) -> dict[str, Any]:
     return {
         "label": label,
@@ -435,6 +442,7 @@ def analyze_segments(
     hl_dirs: Optional[list[Path]] = None,
     coin: str = "ETH",
     l1_fresh_s: float = 2.0,
+    okx_bbo_fresh_s: float = 5.0,
     target_book_fresh_s: float = 5.0,
     hl_book_fresh_s: float = 10.0,
     bucket_ms: int = 100,
@@ -532,8 +540,42 @@ def analyze_segments(
             mask = _channel_fresh_mask(rx_sorted, eval_times_ms, max_age_ms)
             per_ch_masks[ch_key] = mask
             per_ch_usable_pct[ch_key] = 100.0 * sum(mask) / total_seconds
+
+        # Change-only-aware feed liveness masks for joint gate:
+        # - OKX: okx:bbo-tbt <= okx_bbo_fresh_s OR (okx:bbo-tbt initialized AND okx:books5 <= l1_fresh_s)
+        # - HL:  hl:bbo <= l1_fresh_s OR (hl:bbo initialized AND hl:l2Book <= target_book_fresh_s)
+        joint_masks: dict[str, list[bool]] = dict(per_ch_masks)
+        if "okx:bbo-tbt" in per_ch_masks:
+            okx_bbo_rx = sorted(full_grouped_rx.get("okx:bbo-tbt", []))
+            okx_bbo_relaxed = _channel_fresh_mask(okx_bbo_rx, eval_times_ms, int(okx_bbo_fresh_s * 1000))
+            okx_seen = _channel_seen_mask(okx_bbo_rx, eval_times_ms)
+            okx_books5_rx = sorted(full_grouped_rx.get("okx:books5", []))
+            okx_books5_fresh = (
+                _channel_fresh_mask(okx_books5_rx, eval_times_ms, int(l1_fresh_s * 1000))
+                if okx_books5_rx
+                else [False] * total_seconds
+            )
+            okx_live = [
+                okx_bbo_relaxed[i] or (okx_seen[i] and okx_books5_fresh[i])
+                for i in range(total_seconds)
+            ]
+            per_ch_usable_pct["okx:liveness"] = 100.0 * sum(okx_live) / total_seconds
+            joint_masks["okx:bbo-tbt"] = okx_live
+
+        if "hl:bbo" in per_ch_masks and "hl:l2Book" in per_ch_masks:
+            hl_bbo_rx = sorted(full_grouped_rx.get("hl:bbo", []))
+            hl_bbo_seen = _channel_seen_mask(hl_bbo_rx, eval_times_ms)
+            hl_l2_rx = sorted(full_grouped_rx.get("hl:l2Book", []))
+            hl_l2_hb = _channel_fresh_mask(hl_l2_rx, eval_times_ms, int(target_book_fresh_s * 1000))
+            hl_live = [
+                per_ch_masks["hl:bbo"][i] or (hl_bbo_seen[i] and hl_l2_hb[i])
+                for i in range(total_seconds)
+            ]
+            per_ch_usable_pct["hl:bbo_liveness"] = 100.0 * sum(hl_live) / total_seconds
+            joint_masks["hl:bbo"] = hl_live
+
         joint_usable = sum(
-            1 for i in range(total_seconds) if all(per_ch_masks[ch][i] for ch in per_ch_masks)
+            1 for i in range(total_seconds) if all(joint_masks[ch][i] for ch in joint_masks)
         )
         usable_pct = 100.0 * joint_usable / total_seconds
     else:
@@ -598,6 +640,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--coin", default="ETH")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--l1-fresh-s", type=float, default=2.0)
+    parser.add_argument("--okx-bbo-fresh-s", type=float, default=5.0)
     parser.add_argument("--target-book-fresh-s", type=float, default=5.0)
     parser.add_argument(
         "--hl-book-fresh-s",
@@ -635,6 +678,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         hl_dirs=hl_dirs or None,
         coin=args.coin,
         l1_fresh_s=args.l1_fresh_s,
+        okx_bbo_fresh_s=args.okx_bbo_fresh_s,
         target_book_fresh_s=args.target_book_fresh_s,
         hl_book_fresh_s=args.hl_book_fresh_s,
         bucket_ms=args.bucket_ms,
