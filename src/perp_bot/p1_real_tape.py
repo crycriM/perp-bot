@@ -78,10 +78,12 @@ P1_HOLDOUT_WINDOW: tuple[str, str] = ("2027-01-14", "2027-01-27")
 
 FROZEN_FRESHNESS_S: dict[str, float] = {
     "binance_usdm:bookTicker": 2.0,
-    "okx:bbo-tbt": 2.0,
+    "okx:bbo-tbt": 5.0,
+    "okx:books5": 2.0,
     "binance_spot:bookTicker": 5.0,
     "lighter:l2Book": 5.0,
     "hl:bbo": 2.0,
+    "hl:l2Book_heartbeat": 5.0,
     "hl:l2Book": 25.0,
 }
 
@@ -776,6 +778,7 @@ def extract_day_dataset(
     horizon_r5_s: float = 30.0,
     max_leader_divergence_bp: float = 15.0,
     maker_fee_bp: float | None = None,
+    retain_lob: bool = True,
 ) -> P1DayDataset:
     """Extract strictly causal rx_ts features and venue_ts labels for one UTC day."""
     if decision_interval_s <= 0.0:
@@ -943,10 +946,13 @@ def extract_day_dataset(
         okx_state.record_grid_mid(t)
         bin_state.record_grid_mid(t)
 
-        # 4. Frozen per-channel freshness evaluation at local time t
-        okx_fresh = (
-            okx_state.last_l1_rx_s is not None
-            and (t - okx_state.last_l1_rx_s) <= FROZEN_FRESHNESS_S["okx:bbo-tbt"]
+        # 4. Frozen change-only-aware per-channel freshness evaluation at local time t
+        okx_fresh = okx_state.last_l1_rx_s is not None and (
+            (t - okx_state.last_l1_rx_s) <= FROZEN_FRESHNESS_S["okx:bbo-tbt"]
+            or (
+                okx_state.last_l5_rx_s is not None
+                and (t - okx_state.last_l5_rx_s) <= FROZEN_FRESHNESS_S["okx:books5"]
+            )
         )
         bin_fresh = (
             bin_state.last_l1_rx_s is not None
@@ -958,11 +964,16 @@ def extract_day_dataset(
         else:
             l2_idx = bisect_right(l2_rx, t) - 1
             bbo_idx = bisect_right(bbo_rx, t) - 1
+            l2_age = (t - l2_rx[l2_idx]) if l2_idx >= 0 else math.inf
+            bbo_age = (t - bbo_rx[bbo_idx]) if bbo_idx >= 0 else math.inf
             tgt_fresh = (
                 l2_idx >= 0
-                and (t - l2_rx[l2_idx]) <= FROZEN_FRESHNESS_S["hl:l2Book"]
+                and l2_age <= FROZEN_FRESHNESS_S["hl:l2Book"]
                 and bbo_idx >= 0
-                and (t - bbo_rx[bbo_idx]) <= FROZEN_FRESHNESS_S["hl:bbo"]
+                and (
+                    bbo_age <= FROZEN_FRESHNESS_S["hl:bbo"]
+                    or l2_age <= FROZEN_FRESHNESS_S["hl:l2Book_heartbeat"]
+                )
             )
 
         if okx_fresh and bin_fresh and tgt_fresh:
@@ -1180,8 +1191,8 @@ def extract_day_dataset(
         discovery_full_spread_5k_bps=lob.discovery_full_spread_5k_bps,
         is_weekend=_is_weekend_day(segments.utc_day),
         realized_vol_day_bps=realized_vol_day,
-        books=books,
-        trades=trades,
+        books=books if retain_lob else (),
+        trades=trades if retain_lob else (),
         funding=funding,
     )
 
@@ -1461,40 +1472,100 @@ def _to_day_arm_result(
     )
 
 
-def _pooled_train_uptime(
-    cfg: PerpPairConfig,
-    train_datasets: Sequence[P1DayDataset],
-    train_signals: Sequence[Sequence[ExternalSignalPoint]],
-    arm: str,
-    threshold_bp: float,
+def _quantile_threshold_grid(
+    signal_lists: Sequence[Sequence[ExternalSignalPoint]],
     *,
-    strict_trade_through: bool,
-    decision_interval_s: float,
-    local_max_vol_60s_bps: float | None,
+    is_local: bool,
+    target_uptime: float = 0.10,
+    local_max_vol_60s_bps: float | None = None,
+) -> tuple[float, ...]:
+    """Build a compact sorted 5-point score bracket around the empirical (1 - target_uptime) quantile."""
+    scores: list[float] = []
+    for sigs in signal_lists:
+        for s in sigs:
+            if is_local:
+                if local_max_vol_60s_bps is not None and s.local_vol_60s_bps > local_max_vol_60s_bps:
+                    continue
+                sc = min(s.local_bid_score_bp, s.local_ask_score_bp)
+            else:
+                if not s.external_healthy:
+                    continue
+                sc = min(s.bid_score_bp, s.ask_score_bp)
+            if math.isfinite(sc):
+                scores.append(sc)
+    if not scores:
+        return (-15.0, -5.0, 0.0, 5.0, 15.0)
+    scores.sort()
+    n = len(scores)
+
+    def _q(frac: float) -> float:
+        clamped = min(max(frac, 0.0), 1.0)
+        pos = clamped * (n - 1)
+        lo = math.floor(pos)
+        hi = math.ceil(pos)
+        if lo == hi:
+            return float(scores[lo])
+        return float(scores[lo] + (pos - lo) * (scores[hi] - scores[lo]))
+
+    # Active fraction roughly corresponds to top target_uptime of healthy scores,
+    # accounting for risk stops/reentry by bracketing [3.0x .. 0.25x] of target_uptime.
+    u = min(max(float(target_uptime), 0.01), 0.95)
+    raw = [
+        _q(max(0.0, 1.0 - 3.0 * u)),
+        _q(max(0.0, 1.0 - 1.6 * u)),
+        _q(max(0.0, 1.0 - 1.0 * u)),
+        _q(min(1.0, 1.0 - 0.55 * u)),
+        _q(min(1.0, 1.0 - 0.20 * u)),
+    ]
+    # Deduplicate near-identical points while keeping at least 3 distinct values if possible.
+    uniq: list[float] = []
+    for v in sorted(raw):
+        if not uniq or abs(v - uniq[-1]) > 1e-9:
+            uniq.append(v)
+    if len(uniq) < 3:
+        center = uniq[0]
+        uniq = [center - 2.0, center - 0.5, center, center + 0.5, center + 2.0]
+    return tuple(uniq)
+
+
+def _interpolate_threshold_for_uptime(
+    threshold_uptime_pairs: Sequence[tuple[float, float]],
+    target_uptime: float,
 ) -> float:
-    total_rest = 0.0
-    total_wall = 0.0
-    for ds, sigs in zip(train_datasets, train_signals):
-        if not ds.books:
-            continue
-        wall_s = max(ds.grid_ts[-1] - ds.grid_ts[0], decision_interval_s)
-        res = run_arm_replay(
-            cfg,
-            ds.books,
-            ds.trades,
-            ds.funding,
-            arm,
-            sigs,
-            decision_interval_s=decision_interval_s,
-            strict_trade_through=strict_trade_through,
-            clock_uncertainty_s=ds.clock_uncertainty_s,
-            entry_threshold_bp=threshold_bp,
-            local_max_vol_60s_bps=local_max_vol_60s_bps,
-            duration_s=wall_s,
-        )
-        total_rest += res.uptime_union * wall_s
-        total_wall += wall_s
-    return total_rest / total_wall if total_wall > 0.0 else 0.0
+    """Estimate threshold achieving target_uptime from (threshold, realized_uptime) samples."""
+    if not threshold_uptime_pairs:
+        return 0.0
+    pts = sorted(((float(th), float(u)) for th, u in threshold_uptime_pairs), key=lambda x: x[0])
+    if len(pts) == 1:
+        return pts[0][0]
+    # Look for a pair bracketing target_uptime (uptime generally decreases with threshold).
+    for (th_a, u_a), (th_b, u_b) in zip(pts, pts[1:]):
+        lo_u, hi_u = (u_a, u_b) if u_a <= u_b else (u_b, u_a)
+        if lo_u <= target_uptime <= hi_u and abs(u_b - u_a) > 1e-12:
+            frac = (target_uptime - u_a) / (u_b - u_a)
+            return th_a + frac * (th_b - th_a)
+    # Otherwise pick the closest evaluated threshold.
+    best_th, _ = min(pts, key=lambda item: abs(item[1] - target_uptime))
+    return best_th
+
+
+def _interpolate_uptime_at_threshold(
+    threshold_uptime_pairs: Sequence[tuple[float, float]],
+    threshold: float,
+) -> float:
+    """Interpolate realized uptime at ``threshold`` from (threshold, uptime) samples."""
+    if not threshold_uptime_pairs:
+        return 0.0
+    pts = sorted(((float(th), float(u)) for th, u in threshold_uptime_pairs), key=lambda x: x[0])
+    if threshold <= pts[0][0]:
+        return pts[0][1]
+    if threshold >= pts[-1][0]:
+        return pts[-1][1]
+    for (th_a, u_a), (th_b, u_b) in zip(pts, pts[1:]):
+        if th_a <= threshold <= th_b and abs(th_b - th_a) > 1e-12:
+            frac = (threshold - th_a) / (th_b - th_a)
+            return u_a + frac * (u_b - u_a)
+    return pts[0][1]
 
 
 def run_p1_pipeline(
@@ -1521,7 +1592,9 @@ def run_p1_pipeline(
     allow_holdout: bool = False,
     l2: float = 10.0,
 ) -> dict[str, Any]:
-    """Run full real-tape P1 discovery/eval pipeline and emit artifacts to output_dir."""
+    """Run full real-tape P1 discovery/eval pipeline with bounded 1-day LOB memory."""
+    import gc
+
     if not train_days or not eval_days:
         raise ValueError("Both train_days and eval_days must be non-empty")
 
@@ -1539,31 +1612,23 @@ def run_p1_pipeline(
         for d in eval_days
     ]
 
-    # 2. Extract training and evaluation datasets
+    # 2. Extract compact training datasets (retain_lob=False -> ~15 MB/day instead of 10-30 GB/day)
     train_ds = [
         extract_day_dataset(
             seg,
             base_half_spread_bps=base_half_spread_bps,
             decision_interval_s=decision_interval_s,
             action_delay_s=action_delay_s,
+            retain_lob=False,
         )
         for seg in train_segs
-    ]
-    eval_ds = [
-        extract_day_dataset(
-            seg,
-            base_half_spread_bps=base_half_spread_bps,
-            decision_interval_s=decision_interval_s,
-            action_delay_s=action_delay_s,
-        )
-        for seg in eval_segs
     ]
 
     valid_mids = [ds.median_mid for ds in train_ds if ds.median_mid > 0.0]
     if not valid_mids:
         raise ValueError("No non-empty target LOB data found in train_days")
     median_mid = statistics.median(valid_mids)
-    price_tick = min(ds.inferred_price_tick for ds in train_ds if ds.books)
+    price_tick = min(ds.inferred_price_tick for ds in train_ds if ds.grid_ts)
     disc_5k_spread = statistics.median(
         [ds.discovery_full_spread_5k_bps for ds in train_ds if ds.discovery_full_spread_5k_bps > 0.0] or [0.0]
     )
@@ -1579,8 +1644,8 @@ def run_p1_pipeline(
         cancel_latency_s=cancel_latency_s,
     )
 
-    # 3. Fit models strictly on purged training rows
-    first_eval_ts = min((ds.grid_ts[0] for ds in eval_ds if ds.grid_ts), default=None)
+    # 3. Fit models strictly on purged training rows (split_ts = first eval UTC day start)
+    first_eval_ts = min(_day_bounds_epoch_s(seg.utc_day)[0] for seg in eval_segs)
     models = fit_p1_models(
         train_ds,
         split_ts=first_eval_ts,
@@ -1588,11 +1653,124 @@ def run_p1_pipeline(
         action_delay_s=action_delay_s,
     )
 
-    # 4. Out-of-sample R5 30 s diagnostics on eval days
+    # 4. Score training signals and build quantile-bracketed calibration grids
+    train_sigs = [score_day_signals(ds, models) for ds in train_ds]
+    ext_grid = _quantile_threshold_grid(train_sigs, is_local=False, target_uptime=target_uptime)
+    c_arms_requested = tuple(a for a in ("C_D", "C_E", "C_F") if a in arms)
+    loc_grid = (
+        _quantile_threshold_grid(
+            train_sigs,
+            is_local=True,
+            target_uptime=target_uptime,
+            local_max_vol_60s_bps=models.local_max_vol_60s_bps,
+        )
+        if c_arms_requested
+        else ()
+    )
+
+    # 5. Single-pass day-by-day LOB loading for training threshold calibration (<= 1 day LOB in RAM!)
+    ext_rest_by_th: dict[float, float] = {th: 0.0 for th in ext_grid}
+    ext_wall_total = 0.0
+    c_rest_by_arm_th: dict[str, dict[float, float]] = {
+        c_arm: {th: 0.0 for th in loc_grid} for c_arm in c_arms_requested
+    }
+
+    for seg, ds, sigs in zip(train_segs, train_ds, train_sigs):
+        if not ds.grid_ts:
+            continue
+        lob = load_target_day_lob(
+            seg.target_dirs,
+            seg.target,
+            seg.coin,
+            day_bounds_s=_day_bounds_epoch_s(seg.utc_day),
+        )
+        if not lob.books:
+            continue
+        wall_s = max(ds.grid_ts[-1] - ds.grid_ts[0], decision_interval_s)
+        ext_wall_total += wall_s
+        for th in ext_grid:
+            res = run_arm_replay(
+                cfg,
+                lob.books,
+                lob.trades,
+                ds.funding,
+                "D",
+                sigs,
+                decision_interval_s=decision_interval_s,
+                strict_trade_through=strict_tt,
+                clock_uncertainty_s=ds.clock_uncertainty_s,
+                entry_threshold_bp=th,
+                local_max_vol_60s_bps=None,
+                duration_s=wall_s,
+            )
+            ext_rest_by_th[th] += res.uptime_union * wall_s
+        for c_arm in c_arms_requested:
+            for th in loc_grid:
+                res = run_arm_replay(
+                    cfg,
+                    lob.books,
+                    lob.trades,
+                    ds.funding,
+                    c_arm,
+                    sigs,
+                    decision_interval_s=decision_interval_s,
+                    strict_trade_through=strict_tt,
+                    clock_uncertainty_s=ds.clock_uncertainty_s,
+                    entry_threshold_bp=th,
+                    local_max_vol_60s_bps=models.local_max_vol_60s_bps,
+                    duration_s=wall_s,
+                )
+                c_rest_by_arm_th[c_arm][th] += res.uptime_union * wall_s
+        del lob
+        gc.collect()
+
+    ext_pairs = [
+        (th, (ext_rest_by_th[th] / ext_wall_total) if ext_wall_total > 0.0 else 0.0)
+        for th in ext_grid
+    ]
+    ext_threshold = _interpolate_threshold_for_uptime(ext_pairs, target_uptime)
+    # Realized D training uptime at ext_threshold (via interpolation on the same monotone curve)
+    d_train_u = _interpolate_uptime_at_threshold(ext_pairs, ext_threshold)
+    c_target_u = d_train_u if d_train_u > 0.0 else target_uptime
+    c_thresholds: dict[str, float] = {}
+    for c_arm in c_arms_requested:
+        c_pairs = [
+            (th, (c_rest_by_arm_th[c_arm][th] / ext_wall_total) if ext_wall_total > 0.0 else 0.0)
+            for th in loc_grid
+        ]
+        c_thresholds[c_arm] = _interpolate_threshold_for_uptime(c_pairs, c_target_u)
+
+    # Free training signals & feature arrays before streaming eval days
+    train_day_names = [ds.utc_day for ds in train_ds]
+    del train_sigs, train_ds
+    gc.collect()
+
+    # 6. Stream eval days ONE AT A TIME (extract -> R5 diag -> replay -> free LOB immediately)
+    day_results_by_arm: dict[str, list[DayArmResult]] = {arm: [] for arm in arms}
+    all_ledger_rows: list[DayArmResult] = []
+    stress_maps_by_arm: dict[str, list[dict[str, ArmReplayResult]]] = {
+        arm: [] for arm in CANDIDATE_ARMS if arm in arms
+    }
+    latency_totals_ms: dict[int, float] = {d: 0.0 for d in DEFAULT_LATENCY_SWEEP_MS}
     eval_y30: list[float] = []
     eval_p_ext: list[float] = []
     eval_p_loc: list[float] = []
-    for ds in eval_ds:
+    eval_day_names: list[str] = []
+    eval_usable_pct: dict[str, float] = {}
+    eval_clock_u: dict[str, float] = {}
+
+    for day_idx, seg in enumerate(eval_segs):
+        ds = extract_day_dataset(
+            seg,
+            base_half_spread_bps=base_half_spread_bps,
+            decision_interval_s=decision_interval_s,
+            action_delay_s=action_delay_s,
+            retain_lob=True,
+        )
+        eval_day_names.append(ds.utc_day)
+        eval_usable_pct[ds.utc_day] = ds.usable_pct
+        eval_clock_u[ds.utc_day] = ds.clock_uncertainty_s
+
         for i, valid in enumerate(ds.label_valid):
             if not valid:
                 continue
@@ -1600,77 +1778,10 @@ def run_p1_pipeline(
             eval_p_ext.append(models.ext_r5_30s.predict_one(ds.x_ext[i]))
             eval_p_loc.append(models.loc_r5_30s.predict_one(ds.x_local[i]))
 
-    r5_r2_ext = r2_vs_zero(eval_y30, eval_p_ext) if eval_y30 else 0.0
-    r5_r2_loc = r2_vs_zero(eval_y30, eval_p_loc) if eval_y30 else 0.0
-    r5_inc_r2 = incremental_r2(eval_y30, eval_p_ext, eval_p_loc) if eval_y30 else 0.0
-    r5_verdict = "supported" if (r5_r2_ext > 0.0 and r5_inc_r2 > 0.0) else "no_external_lead"
-
-    # 5. Score training and eval days into ExternalSignalPoints
-    train_sigs = [score_day_signals(ds, models) for ds in train_ds]
-    eval_sigs = [score_day_signals(ds, models) for ds in eval_ds]
-
-    # 6. Training-only uptime threshold calibration (single common threshold for D/E/F, matched C twins)
-    ext_threshold = calibrate_uptime_threshold(
-        lambda th: _pooled_train_uptime(
-            cfg,
-            train_ds,
-            train_sigs,
-            "D",
-            th,
-            strict_trade_through=strict_tt,
-            decision_interval_s=decision_interval_s,
-            local_max_vol_60s_bps=None,
-        ),
-        target_uptime=target_uptime,
-        tol=0.01,
-        low=-15.0,
-        high=15.0,
-        max_iter=10,
-    )
-
-    c_thresholds: dict[str, float] = {}
-    for c_arm, ext_arm in (("C_D", "D"), ("C_E", "E"), ("C_F", "F")):
-        if c_arm not in arms:
-            continue
-        ext_train_u = _pooled_train_uptime(
-            cfg,
-            train_ds,
-            train_sigs,
-            ext_arm,
-            ext_threshold,
-            strict_trade_through=strict_tt,
-            decision_interval_s=decision_interval_s,
-            local_max_vol_60s_bps=None,
-        )
-        c_thresholds[c_arm] = calibrate_uptime_threshold(
-            lambda th, arm_name=c_arm: _pooled_train_uptime(
-                cfg,
-                train_ds,
-                train_sigs,
-                arm_name,
-                th,
-                strict_trade_through=strict_tt,
-                decision_interval_s=decision_interval_s,
-                local_max_vol_60s_bps=models.local_max_vol_60s_bps,
-            ),
-            target_uptime=ext_train_u if ext_train_u > 0.0 else target_uptime,
-            tol=0.01,
-            low=-15.0,
-            high=15.0,
-            max_iter=10,
-        )
-
-    # 7. Replay requested arms across eval days
-    day_results_by_arm: dict[str, list[DayArmResult]] = {arm: [] for arm in arms}
-    all_ledger_rows: list[DayArmResult] = []
-    stress_maps_by_arm: dict[str, list[dict[str, ArmReplayResult]]] = {
-        arm: [] for arm in CANDIDATE_ARMS if arm in arms
-    }
-    latency_totals_ms: dict[int, float] = {d: 0.0 for d in DEFAULT_LATENCY_SWEEP_MS}
-
-    for day_idx, (ds, sigs) in enumerate(zip(eval_ds, eval_sigs)):
+        sigs = score_day_signals(ds, models)
         wall_s = max(ds.grid_ts[-1] - ds.grid_ts[0], decision_interval_s) if ds.grid_ts else 0.0
         is_hv = ds.realized_vol_day_bps > high_vol_cut
+
         for arm in arms:
             th = c_thresholds.get(arm, ext_threshold)
             loc_vol_cap = models.local_max_vol_60s_bps if arm.startswith("C_") else None
@@ -1733,7 +1844,15 @@ def run_p1_pipeline(
             for d_ms, s_res in sweep.items():
                 latency_totals_ms[d_ms] += s_res.net_pnl
 
-    # 8. Selection & Confirmation using frozen 8-pair Bonferroni alpha (0.05/8 = 0.00625)
+        del ds, sigs
+        gc.collect()
+
+    r5_r2_ext = r2_vs_zero(eval_y30, eval_p_ext) if eval_y30 else 0.0
+    r5_r2_loc = r2_vs_zero(eval_y30, eval_p_loc) if eval_y30 else 0.0
+    r5_inc_r2 = incremental_r2(eval_y30, eval_p_ext, eval_p_loc) if eval_y30 else 0.0
+    r5_verdict = "supported" if (r5_r2_ext > 0.0 and r5_inc_r2 > 0.0) else "no_external_lead"
+
+    # 7. Selection & Confirmation using frozen 8-pair Bonferroni alpha (0.05/8 = 0.00625)
     stresses_by_arm: dict[str, StressOutcomes | None] = {}
     for arm, maps in stress_maps_by_arm.items():
         if maps:
@@ -1810,10 +1929,10 @@ def run_p1_pipeline(
     summary = {
         "target": target_norm,
         "coin": coin_up,
-        "train_days": [ds.utc_day for ds in train_ds],
-        "eval_days": [ds.utc_day for ds in eval_ds],
-        "n_train_days": len(train_ds),
-        "n_eval_days": len(eval_ds),
+        "train_days": train_day_names,
+        "eval_days": eval_day_names,
+        "n_train_days": len(train_day_names),
+        "n_eval_days": len(eval_day_names),
         "pair_alpha": P1_PAIR_ALPHA,
         "base_half_spread_bps": base_half_spread_bps,
         "strict_trade_through": strict_tt,
@@ -1830,8 +1949,8 @@ def run_p1_pipeline(
         "primary_arm": primary_arm,
         "confirmation_passed": confirmation.passed,
         "confirmation_inconclusive": confirmation.inconclusive,
-        "eval_usable_pct": {ds.utc_day: ds.usable_pct for ds in eval_ds},
-        "eval_clock_uncertainty_s": {ds.utc_day: ds.clock_uncertainty_s for ds in eval_ds},
+        "eval_usable_pct": eval_usable_pct,
+        "eval_clock_uncertainty_s": eval_clock_u,
         "eval_arm_fills": {
             arm: sum(r.n_maker_fills for r in rows) for arm, rows in day_results_by_arm.items()
         },
